@@ -164,7 +164,11 @@ async function listPurchasedNumbers() {
 }
 
 async function createCredentialConnection({ username, password, userId }) {
-  const outboundVoiceProfileId = String(process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID || "").trim();
+  const outboundVoiceProfileId = String(
+    process.env.TELNYX_OUTBOUND_PROFILE_ID ||
+    process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID ||
+    ""
+  ).trim();
   if (!outboundVoiceProfileId) {
     throw new TelnyxApiError(503, "Telnyx outbound calling is not configured.");
   }
@@ -210,7 +214,11 @@ async function sendSms({ to, text }) {
 function isSipProvisioningConfigured() {
   return Boolean(
     String(process.env.TELNYX_API_KEY || "").trim() &&
-    String(process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID || "").trim()
+    String(
+      process.env.TELNYX_OUTBOUND_PROFILE_ID ||
+      process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID ||
+      ""
+    ).trim()
   );
 }
 

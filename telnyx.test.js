@@ -44,8 +44,10 @@ test("Telnyx API calls use the v2 endpoint, bearer auth, and retry transient fai
 test("Telnyx SIP provisioning requires and attaches an outbound voice profile", async () => {
   const originalFetch = global.fetch;
   const originalApiKey = process.env.TELNYX_API_KEY;
+  const originalOutboundProfileId = process.env.TELNYX_OUTBOUND_PROFILE_ID;
   const originalVoiceProfileId = process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID;
   process.env.TELNYX_API_KEY = "test-api-key";
+  delete process.env.TELNYX_OUTBOUND_PROFILE_ID;
   delete process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID;
 
   try {
@@ -57,7 +59,7 @@ test("Telnyx SIP provisioning requires and attaches an outbound voice profile", 
     delete process.env.TELNYX_API_KEY;
     assert.equal(isSipProvisioningConfigured(), false);
     process.env.TELNYX_API_KEY = "test-api-key";
-    process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID = "voice-profile-id";
+    process.env.TELNYX_OUTBOUND_PROFILE_ID = "voice-profile-id";
     assert.equal(isSipProvisioningConfigured(), true);
     let requestBody;
     global.fetch = async (_url, options) => {
@@ -80,6 +82,8 @@ test("Telnyx SIP provisioning requires and attaches an outbound voice profile", 
     global.fetch = originalFetch;
     if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
     else process.env.TELNYX_API_KEY = originalApiKey;
+    if (originalOutboundProfileId === undefined) delete process.env.TELNYX_OUTBOUND_PROFILE_ID;
+    else process.env.TELNYX_OUTBOUND_PROFILE_ID = originalOutboundProfileId;
     if (originalVoiceProfileId === undefined) delete process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID;
     else process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID = originalVoiceProfileId;
   }
@@ -100,6 +104,29 @@ test("Telnyx cleanup treats already-removed resources as idempotent", async () =
       updatePhoneNumberConnection("missing-number", "connection-id"),
       /Telnyx rejected/
     );
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
+
+test("Telnyx number updates attach the SIP connection ID", async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  let request;
+  process.env.TELNYX_API_KEY = "test-api-key";
+  global.fetch = async (url, options) => {
+    request = { url: String(url), body: JSON.parse(options.body) };
+    return new Response(JSON.stringify({ data: { id: "number-id" } }), {
+      status: 200,
+      headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    await updatePhoneNumberConnection("number-id", "connection-id");
+    assert.equal(request.url, "https://api.telnyx.com/v2/phone_numbers/number-id");
+    assert.deepEqual(request.body, { connection_id: "connection-id" });
   } finally {
     global.fetch = originalFetch;
     if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;

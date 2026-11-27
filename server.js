@@ -247,9 +247,11 @@ CREATE TABLE IF NOT EXISTS sip_accounts (
   password_iv bytea NOT NULL,
   password_tag bytea NOT NULL,
   telnyx_connection_id text,
+  is_vip boolean NOT NULL DEFAULT false,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE sip_accounts ADD COLUMN IF NOT EXISTS telnyx_connection_id text;
+ALTER TABLE sip_accounts ADD COLUMN IF NOT EXISTS is_vip boolean NOT NULL DEFAULT false;
 CREATE UNIQUE INDEX IF NOT EXISTS sip_accounts_telnyx_id_idx
   ON sip_accounts(telnyx_connection_id) WHERE telnyx_connection_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS webhook_nonces (
@@ -467,22 +469,24 @@ function publicSipAccount(row) {
       row.password_tag,
       DATA_KEY
     ),
-    connectionId: row.telnyx_connection_id
+    connectionId: row.telnyx_connection_id,
+    isVip: Boolean(row.is_vip)
   };
 }
 
 async function ensureTelnyxSipAccount(userId) {
   const existing = await pool.query(
-    `SELECT sip_domain, sip_username, password_ciphertext, password_iv,
-            password_tag, telnyx_connection_id
-     FROM sip_accounts WHERE user_id = $1 AND telnyx_connection_id IS NOT NULL`,
+    `UPDATE sip_accounts
+     SET is_vip = true, updated_at = now()
+     WHERE user_id = $1 AND telnyx_connection_id IS NOT NULL
+     RETURNING sip_domain, sip_username, password_ciphertext, password_iv,
+               password_tag, telnyx_connection_id, is_vip`,
     [userId]
   );
   if (existing.rowCount > 0) return publicSipAccount(existing.rows[0]);
   if (!TELNYX_API_KEY) throw new TelnyxApiError(503, "Telnyx SIP provisioning is not configured.");
 
-  const configuredDomain = String(process.env.TELNYX_SIP_DOMAIN || "").trim();
-  const sipDomain = configuredDomain || "sip.telnyx.com";
+  const sipDomain = "sip.telnyx.com";
   const username = `vs${crypto.randomBytes(15).toString("hex")}`;
   const password = crypto.randomBytes(32).toString("base64url");
   let connectionId = null;
@@ -492,8 +496,8 @@ async function ensureTelnyxSipAccount(userId) {
     const inserted = await pool.query(
       `INSERT INTO sip_accounts
        (user_id, sip_domain, sip_username, password_ciphertext, password_iv,
-        password_tag, telnyx_connection_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+        password_tag, telnyx_connection_id, is_vip)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, true)
        ON CONFLICT (user_id) DO UPDATE SET
          sip_domain = EXCLUDED.sip_domain,
          sip_username = EXCLUDED.sip_username,
@@ -501,17 +505,18 @@ async function ensureTelnyxSipAccount(userId) {
          password_iv = EXCLUDED.password_iv,
          password_tag = EXCLUDED.password_tag,
          telnyx_connection_id = EXCLUDED.telnyx_connection_id,
+         is_vip = true,
          updated_at = now()
        WHERE sip_accounts.telnyx_connection_id IS NULL
        RETURNING sip_domain, sip_username, password_ciphertext, password_iv,
-                 password_tag, telnyx_connection_id`,
+                 password_tag, telnyx_connection_id, is_vip`,
       [userId, sipDomain, username, ciphertext, iv, tag, connectionId]
     );
     if (inserted.rowCount > 0) return publicSipAccount(inserted.rows[0]);
 
     const concurrent = await pool.query(
       `SELECT sip_domain, sip_username, password_ciphertext, password_iv,
-              password_tag, telnyx_connection_id
+              password_tag, telnyx_connection_id, is_vip
        FROM sip_accounts WHERE user_id = $1 AND telnyx_connection_id IS NOT NULL`,
       [userId]
     );
@@ -836,7 +841,13 @@ app.get("/health", async (_req, res, next) => {
         configured: Boolean(TELNYX_API_KEY),
         webhookConfigured: Boolean(TELNYX_PUBLIC_KEY),
         messagingProfileConfigured: Boolean(String(process.env.TELNYX_MESSAGING_PROFILE_ID || "").trim()),
-        outboundVoiceProfileConfigured: Boolean(String(process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID || "").trim()),
+        outboundVoiceProfileConfigured: Boolean(
+          String(
+            process.env.TELNYX_OUTBOUND_PROFILE_ID ||
+            process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID ||
+            ""
+          ).trim()
+        ),
         lastInventorySync: telnyxSyncStatus.lastSuccessAt
       }
     });
@@ -1327,7 +1338,10 @@ app.post("/api/numbers/unlock-vip", authenticate, async (req, res, next) => {
       sipAccount = await ensureTelnyxSipAccount(req.user.id);
     }
     if (sipAccount && number.rows[0].telnyx_phone_number_id) {
-      await updatePhoneNumberConnection(number.rows[0].telnyx_phone_number_id, sipAccount);
+      await updatePhoneNumberConnection(
+        number.rows[0].telnyx_phone_number_id,
+        sipAccount.connectionId
+      );
     }
     await client.query(
       `UPDATE phone_numbers
@@ -1523,7 +1537,10 @@ app.post("/api/vip/purchase", authenticate, async (req, res, next) => {
     // 3. Update connection
     if (isSipProvisioningConfigured()) {
        const sipAccount = await ensureTelnyxSipAccount(req.user.id);
-       await updatePhoneNumberConnection(number.telnyx_phone_number_id, sipAccount);
+       await updatePhoneNumberConnection(
+         number.telnyx_phone_number_id,
+         sipAccount.connectionId
+       );
     }
 
     await client.query("COMMIT");
@@ -1622,18 +1639,21 @@ app.get("/api/voip-config", authenticate, async (req, res, next) => {
     if (vip.rowCount === 0) {
       return res.status(200).json({
         configured: false,
+        sip_username: null,
         message: "Unlock a VIP number (50 CR) to enable outbound VoIP calling"
       });
     }
     if (!vip.rows[0].telnyx_phone_number_id) {
       return res.status(200).json({
         configured: false,
+        sip_username: null,
         message: "Your VIP number is not linked to Telnyx for outbound VoIP calling."
       });
     }
     if (!isSipProvisioningConfigured()) {
       return res.status(200).json({
         configured: false,
+        sip_username: null,
         message: "Telnyx SIP provisioning is not configured for this VIP account."
       });
     }
@@ -1675,6 +1695,8 @@ app.get("/api/voip-config", authenticate, async (req, res, next) => {
     }
     return res.json({
       configured: true,
+      is_vip: account.isVip,
+      sip_username: account.username,
       domain: account.domain,
       username: account.username,
       password: account.password,
