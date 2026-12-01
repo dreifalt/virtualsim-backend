@@ -16,6 +16,8 @@ process.env.STAGING_AD_REWARD_FALLBACK = "true";
 
 let credits = 0;
 let fallbackGranted = false;
+let hasActiveVip = false;
+let vipCatalogRows = [];
 Pool.prototype.query = async function (query) {
   if (query.includes("SELECT id, email, phone_number, credits, token_version, two_factor_enabled FROM users")) {
     return {
@@ -30,7 +32,15 @@ Pool.prototype.query = async function (query) {
       rowCount: 1
     };
   }
-  if (query.includes("FROM phone_numbers")) return { rows: [], rowCount: 0 };
+  if (query.includes("AS has_vip")) {
+    return { rows: [{ has_vip: hasActiveVip }], rowCount: 1 };
+  }
+  if (query.includes("FROM phone_numbers")) {
+    const rows = query.includes("SELECT id, country, city, dialing_code, phone_number, flag")
+      ? vipCatalogRows
+      : [];
+    return { rows, rowCount: rows.length };
+  }
   if (query.includes("FROM sms_messages")) return { rows: [], rowCount: 0 };
   throw new Error(`Unexpected staging test query: ${query}`);
 };
@@ -78,30 +88,73 @@ async function withServer(action) {
   }
 }
 
-test("staging mode shares only synthetic numbers and OTP messages", async () => {
+test("staging mode does not list or claim free numbers", async () => {
   await withServer(async (baseUrl) => {
     const headers = { authorization: `Bearer ${authToken}` };
     const numbersResponse = await fetch(`${baseUrl}/api/numbers`, { headers });
     const numbers = (await numbersResponse.json()).numbers;
     assert.equal(numbersResponse.status, 200);
-    assert.deepEqual(numbers, [{
-      id: "staging-shared-free-us",
-      country: "United States",
-      city: "Synthetic test number",
-      dialingCode: "+1",
-      number: "+15555550100",
-      flag: "🇺🇸",
-      label: "FREE_SHARED",
-      active: true
-    }]);
+    assert.deepEqual(numbers, []);
 
+    const claimResponse = await fetch(`${baseUrl}/api/numbers/claim-free`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: "{}"
+    });
+    assert.equal(claimResponse.status, 410);
+    assert.match((await claimResponse.json()).error, /Google Play/);
+
+    const directPurchaseResponse = await fetch(`${baseUrl}/api/vip/purchase`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ numberId: "number-id" })
+    });
+    assert.equal(directPurchaseResponse.status, 410);
+
+    const lockedInbox = await fetch(`${baseUrl}/api/messages`, { headers });
+    assert.equal(lockedInbox.status, 403);
+
+    hasActiveVip = true;
     const messagesResponse = await fetch(`${baseUrl}/api/messages`, { headers });
     const messages = (await messagesResponse.json()).messages;
     assert.equal(messagesResponse.status, 200);
     assert.equal(messages[0].service, "STAGING SYNTHETIC TEST");
     assert.equal(messages[0].code, "246810");
     assert.match(messages[0].message, /not from Telnyx/);
+    hasActiveVip = false;
   });
+});
+
+test("VIP catalog entries are bound to the Google Play product", async () => {
+  vipCatalogRows = [{
+    id: "catalog-number",
+    country: "United States",
+    city: "New York",
+    dialing_code: "+1",
+    phone_number: "+12125550123",
+    flag: "🇺🇸"
+  }];
+  try {
+    await withServer(async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/vip/numbers`, {
+        headers: { authorization: `Bearer ${authToken}` }
+      });
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).numbers, [{
+        id: "catalog-number",
+        country: "United States",
+        city: "New York",
+        dialingCode: "+1",
+        number: "+12125550123",
+        flag: "🇺🇸",
+        is_vip: true,
+        tier: "vip",
+        productId: "virtualsim_vip_number"
+      }]);
+    });
+  } finally {
+    vipCatalogRows = [];
+  }
 });
 
 test("staging ad fallback grants 10 credits once per account", async () => {

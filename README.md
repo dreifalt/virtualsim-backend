@@ -20,15 +20,15 @@ The server creates and migrates its schema at startup. `/health` checks the data
 
 - Set `TELNYX_API_KEY` to a backend-only API key with permission to list purchased phone numbers, send SMS, manage phone-number connections, and create/delete credential connections. Never put it in the Android app.
 - Set `TELNYX_MESSAGING_PROFILE_ID` to the profile used to send VirtualSIM Pro sign-in codes. Phone authentication sends a six-digit code that expires after 10 minutes; requests are rate-limited and verification permits at most five guesses.
-- Purchased numbers in these countries are imported: Australia, Austria, Belgium, Canada, Denmark, France, Germany, Ireland, Italy, Netherlands, Norway, Poland, Portugal, Spain, Sweden, Switzerland, United Kingdom, and United States. Active numbers tagged with `TELNYX_VIP_TAG` (default `vip`) enter the private VIP pool; other supported active purchased numbers enter the free pool. Tag numbers in Telnyx Mission Control and the sync applies changes every 15 minutes by default (`TELNYX_SYNC_INTERVAL_MS`).
-- A signed-in user claims one free number at `POST /api/numbers/claim-free`; it is exclusively assigned and attached to that user's SIP connection when SIP provisioning is configured. Without it, the claim succeeds in `SMS_ONLY` mode. VIP assignment is performed only after the backend verifies the Google Play purchase.
+- Purchased numbers in these countries are imported: Australia, Austria, Belgium, Canada, Denmark, France, Germany, Ireland, Italy, Netherlands, Norway, Poland, Portugal, Spain, Sweden, Switzerland, United Kingdom, and United States. All active, supported, unassigned purchased numbers are offered as VIP SIMs, linked to `VIP_PRODUCT_ID`, and synced every 15 minutes by default (`TELNYX_SYNC_INTERVAL_MS`); free claiming is disabled.
+- A user selects an available VIP SIM and completes its Google Play Billing purchase. The backend verifies the purchase token before assigning the number, provisioning SIP credentials, and attaching the number's Telnyx connection. Direct free claims and credit-only VIP assignments are disabled.
 - For inbound OTPs, configure each Telnyx Messaging Profile used by these numbers to send the `message.received` event to `https://<your-host>/api/webhook/sms`. Set `TELNYX_PUBLIC_KEY` to the webhook verification public key shown in Telnyx Mission Control. The backend verifies the Ed25519 signature over the original request body and rejects stale callbacks. Do not disable signature verification.
-- SIP credentials are generated individually for each active VIP SIM customer and encrypted at rest. The authenticated `GET /api/voip-config` endpoint returns credentials only while the user has an active VIP number and registers the app to `sip.telnyx.com` over TLS on port 5061. The Android Linphone core uses ICE/STUN and tracks the default Wi-Fi or cellular network. `TELNYX_OUTBOUND_PROFILE_ID` is required before the backend provisions SIP credentials; configure that profile's allowed destinations, caller-ID policy, and spend limits in Telnyx. The backend does not grant free PSTN calling—Telnyx account configuration and rates apply.
+- SIP credentials are generated individually for each active VIP SIM customer and encrypted at rest. The authenticated `GET /api/voip-config` endpoint returns credentials only while the user has an active VIP number and registers the app to `sip.telnyx.com` over TLS on port 5061. The Android Linphone core uses ICE/STUN and tracks the default Wi-Fi or cellular network. `TELNYX_OUTBOUND_VOICE_PROFILE_ID` is required before the backend provisions SIP credentials; configure that profile's allowed destinations, caller-ID policy, and spend limits in Telnyx. The backend does not grant free PSTN calling—Telnyx account configuration and rates apply.
 - Account deletion detaches assigned Telnyx numbers and deletes the user's credential connection before removing local account data.
 
 After adding these values in Render (or another host), redeploy the backend and check `/health` for Telnyx configuration and a successful inventory sync. No live carrier requests are made by the test suite.
 
-For isolated staging tests, set `NODE_ENV=staging` and explicitly enable `STAGING_SHARED_FREE_NUMBERS=true` and/or `STAGING_AD_REWARD_FALLBACK=true`. The shared number and OTP are synthetic and never sourced from or routed through Telnyx. The ad fallback grants 10 credits once per account only in staging; production continues to require a verified rewarded-ad callback, which grants exactly 10 app credits.
+For isolated staging tests, set `NODE_ENV=staging` and explicitly enable `STAGING_SHARED_FREE_NUMBERS=true` and/or `STAGING_AD_REWARD_FALLBACK=true`. The synthetic staging OTP is never sourced from or routed through Telnyx; staging does not list or claim a free number. The ad fallback grants 10 credits once per account only in staging; production continues to require a verified rewarded-ad callback, which grants exactly 10 app credits.
 
 ## API
 
@@ -37,9 +37,8 @@ For isolated staging tests, set `NODE_ENV=staging` and explicitly enable `STAGIN
 - `GET /api/profile` — return the caller's profile, wallet credits, and VIP availability.
 - `GET /api/numbers` — return only numbers assigned to the caller.
 - `GET /api/numbers/vip` — list currently available VIP numbers for selection.
-- `POST /api/numbers/unlock-vip` — atomically spend 50 wallet credits and assign the selected VIP number.
-- `POST /api/numbers/claim-free` — claim one free number; repeats return the user's existing free assignment.
-- `GET /api/messages` — return only the caller's SMS messages from the last 24 hours.
+- `POST /api/store/verify-vip` — verify a Google Play Billing token, provision/attach the selected VIP SIM, and activate its calling entitlement.
+- `GET /api/messages` — return only the active VIP customer's SMS messages from the last 24 hours.
 - `GET /api/voip-config` — automatically provision or return the caller's Telnyx SIP account; requires bearer auth and uses `Cache-Control: no-store`.
 - `DELETE /api/account` — detach the caller's Telnyx numbers, delete their SIP connection, and remove their account data.
 - `POST /api/webhook/sms` — signature-verified Telnyx inbound SMS callback.

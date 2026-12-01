@@ -26,7 +26,6 @@ const {
   COUNTRY_DETAILS,
   createCredentialConnection,
   deleteCredentialConnection,
-  getAvailablePhoneNumbers,
   inventoryRecord,
   isSipProvisioningConfigured,
   listPurchasedNumbers,
@@ -70,16 +69,8 @@ const TELNYX_VIP_TAG = process.env.TELNYX_VIP_TAG || "vip";
 const TELNYX_SYNC_INTERVAL_MS = Number(process.env.TELNYX_SYNC_INTERVAL_MS || 15 * 60 * 1000);
 const PLAY_PACKAGE_NAME = process.env.PLAY_PACKAGE_NAME || "com.virtualsim.pro";
 const VIP_PRODUCT_ID = process.env.VIP_PRODUCT_ID || "virtualsim_vip_number";
-const VIP_CREDIT_COST = 50;
 const REWARD_CREDITS = 10;
 const resetCodes = new Map();
-const VIP_COUNTRY_FALLBACKS = Object.freeze({
-  US: ["+12025550101", "+12025550102"],
-  GB: ["+442079460101", "+442079460102"],
-  CA: ["+14165550101", "+14165550102"],
-  DK: ["+4533111010", "+4533111011"],
-  PR: ["+17875550101", "+17875550102"]
-});
 const STAGING_SHARED_FREE_NUMBERS_ENABLED =
   process.env.NODE_ENV === "staging" && process.env.STAGING_SHARED_FREE_NUMBERS === "true";
 const STAGING_AD_REWARD_FALLBACK_ENABLED =
@@ -191,6 +182,9 @@ CREATE TABLE IF NOT EXISTS phone_numbers (
   telnyx_phone_number_id text,
   telnyx_connection_id text,
   vip_expires_at timestamptz,
+  is_vip boolean NOT NULL DEFAULT false,
+  tier text,
+  product_id text,
   active boolean NOT NULL DEFAULT true,
   created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -204,6 +198,9 @@ CREATE TABLE IF NOT EXISTS phone_auth_challenges (
 ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS telnyx_phone_number_id text;
 ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS telnyx_connection_id text;
 ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS vip_expires_at timestamptz;
+ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS is_vip boolean NOT NULL DEFAULT false;
+ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS tier text;
+ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS product_id text;
 DO $$
 BEGIN
   IF EXISTS (
@@ -279,11 +276,14 @@ CREATE TABLE IF NOT EXISTS vip_purchases (
   user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   product_id text NOT NULL,
   number_id text UNIQUE REFERENCES phone_numbers(id) ON DELETE CASCADE,
+  requested_number_id text REFERENCES phone_numbers(id) ON DELETE SET NULL,
   status text NOT NULL DEFAULT 'active',
   created_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE vip_purchases ALTER COLUMN number_id DROP NOT NULL;
 ALTER TABLE vip_purchases ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
+ALTER TABLE vip_purchases ADD COLUMN IF NOT EXISTS requested_number_id text
+  REFERENCES phone_numbers(id) ON DELETE SET NULL;
 DO $$
 BEGIN
   IF NOT EXISTS (
@@ -604,7 +604,7 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
     await client.query("BEGIN");
     transactionStarted = true;
     const purchase = await client.query(
-      `SELECT user_id, product_id, number_id, status
+      `SELECT user_id, product_id, number_id, requested_number_id, status
        FROM vip_purchases WHERE purchase_token_hash = $1 FOR UPDATE`,
       [tokenHash]
     );
@@ -612,6 +612,7 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
     if (purchase.rows[0].user_id !== userId || purchase.rows[0].product_id !== productId) {
       throw new TelnyxApiError(409, "This Play purchase has already been applied to another account.");
     }
+    const preferredNumberId = requestedNumberId || purchase.rows[0].requested_number_id || null;
 
     if (purchase.rows[0].status === "active" && purchase.rows[0].number_id) {
       const active = await client.query(
@@ -636,12 +637,12 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
     const available = await client.query(
       `SELECT id, phone_number, country, city, dialing_code, flag, telnyx_phone_number_id
        FROM phone_numbers
-       WHERE user_id IS NULL AND active AND number_type = 'VIP_PRIVATE'
+       WHERE user_id IS NULL AND active AND number_type IN ('FREE_POOL', 'VIP_PRIVATE')
          AND telnyx_phone_number_id IS NOT NULL
          AND (vip_expires_at IS NULL OR vip_expires_at > now())
        ORDER BY CASE WHEN id = $1 THEN 0 ELSE 1 END, created_at
        LIMIT 1 FOR UPDATE SKIP LOCKED`,
-      [requestedNumberId]
+      [preferredNumberId]
     );
     let number = available.rows[0] || null;
     const shouldProvision = process.env.AUTO_PROVISION_TELNYX === "true";
@@ -659,9 +660,10 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
       const inserted = await client.query(
         `INSERT INTO phone_numbers
          (id, user_id, phone_number, country, city, dialing_code, flag, number_type,
-          telnyx_phone_number_id, telnyx_connection_id, vip_expires_at, active)
+          telnyx_phone_number_id, telnyx_connection_id, vip_expires_at,
+          is_vip, tier, product_id, active)
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'VIP_PRIVATE', $8, $9,
-                 now() + interval '30 days', true)
+                 now() + interval '30 days', true, 'vip', $10, true)
          ON CONFLICT (phone_number) DO UPDATE SET
            user_id = EXCLUDED.user_id,
            country = EXCLUDED.country,
@@ -672,6 +674,9 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
            telnyx_phone_number_id = EXCLUDED.telnyx_phone_number_id,
            telnyx_connection_id = EXCLUDED.telnyx_connection_id,
            vip_expires_at = EXCLUDED.vip_expires_at,
+           is_vip = true,
+           tier = 'vip',
+           product_id = EXCLUDED.product_id,
            active = true
          WHERE phone_numbers.user_id IS NULL
          RETURNING id, phone_number, country, city, dialing_code, flag, vip_expires_at`,
@@ -684,7 +689,8 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
           newlyOrderedNumber.dialingCode,
           newlyOrderedNumber.flag,
           newlyOrderedNumber.telnyxPhoneNumberId,
-          sipAccount.connectionId
+          sipAccount.connectionId,
+          VIP_PRODUCT_ID
         ]
       );
       if (inserted.rowCount === 0) throw new Error("The ordered VIP number is already assigned.");
@@ -695,10 +701,12 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
       const assigned = await client.query(
         `UPDATE phone_numbers
          SET user_id = $1, telnyx_connection_id = $2,
-             vip_expires_at = now() + interval '30 days'
-         WHERE id = $3 AND user_id IS NULL AND active AND number_type = 'VIP_PRIVATE'
+             vip_expires_at = now() + interval '30 days',
+             number_type = 'VIP_PRIVATE', is_vip = true, tier = 'vip', product_id = $4
+         WHERE id = $3 AND user_id IS NULL AND active
+           AND number_type IN ('FREE_POOL', 'VIP_PRIVATE')
          RETURNING id, phone_number, country, city, dialing_code, flag, vip_expires_at`,
-        [userId, sipAccount.connectionId, number.id]
+        [userId, sipAccount.connectionId, number.id, VIP_PRODUCT_ID]
       );
       if (assigned.rowCount === 0) throw new Error("The VIP number could not be assigned.");
       number = assigned.rows[0];
@@ -780,8 +788,8 @@ async function syncTelnyxInventory() {
       await client.query(
         `INSERT INTO phone_numbers
          (id, phone_number, country, city, dialing_code, flag, number_type,
-          telnyx_phone_number_id, active)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)
+          telnyx_phone_number_id, is_vip, tier, product_id, active)
+         VALUES ($1, $2, $3, $4, $5, $6, 'VIP_PRIVATE', $7, true, 'vip', $8, true)
          ON CONFLICT (phone_number) DO UPDATE SET
            telnyx_phone_number_id = EXCLUDED.telnyx_phone_number_id,
            country = EXCLUDED.country,
@@ -792,6 +800,12 @@ async function syncTelnyxInventory() {
              WHEN phone_numbers.user_id IS NULL THEN EXCLUDED.number_type
              ELSE phone_numbers.number_type
            END,
+           is_vip = CASE WHEN phone_numbers.user_id IS NULL THEN true ELSE phone_numbers.is_vip END,
+           tier = CASE WHEN phone_numbers.user_id IS NULL THEN 'vip' ELSE phone_numbers.tier END,
+           product_id = CASE
+             WHEN phone_numbers.user_id IS NULL THEN EXCLUDED.product_id
+             ELSE phone_numbers.product_id
+           END,
            active = true`,
         [
           crypto.randomUUID(),
@@ -800,8 +814,8 @@ async function syncTelnyxInventory() {
           record.city,
           record.dialingCode,
           record.flag,
-          record.numberType,
-          record.telnyxPhoneNumberId
+          record.telnyxPhoneNumberId,
+          VIP_PRODUCT_ID
         ]
       );
     }
@@ -843,8 +857,8 @@ app.get("/health", async (_req, res, next) => {
         messagingProfileConfigured: Boolean(String(process.env.TELNYX_MESSAGING_PROFILE_ID || "").trim()),
         outboundVoiceProfileConfigured: Boolean(
           String(
-            process.env.TELNYX_OUTBOUND_PROFILE_ID ||
             process.env.TELNYX_OUTBOUND_VOICE_PROFILE_ID ||
+            process.env.TELNYX_OUTBOUND_PROFILE_ID ||
             ""
           ).trim()
         ),
@@ -1261,24 +1275,11 @@ app.get("/api/profile", authenticate, async (req, res, next) => {
 app.get("/api/numbers", authenticate, async (req, res, next) => {
   try {
     const result = await pool.query(
-      `SELECT country, city, dialing_code, phone_number, flag,
-              CASE
-                WHEN number_type IN ('FREE_POOL', 'FREE_ASSIGNED') THEN 'FREE_ASSIGNED'
-                ELSE number_type
-              END AS number_type,
-              active
+      `SELECT country, city, dialing_code, phone_number, flag, active
        FROM phone_numbers
-       WHERE active = true
-         AND (
-           number_type IN ('FREE_POOL', 'FREE_ASSIGNED')
-           OR (number_type = 'VIP_PRIVATE' AND user_id = $1
-               AND (vip_expires_at IS NULL OR vip_expires_at > now()))
-         )
-       ORDER BY CASE number_type
-         WHEN 'FREE_POOL' THEN 0
-         WHEN 'FREE_ASSIGNED' THEN 1
-         ELSE 2
-       END, country`,
+       WHERE active = true AND user_id = $1 AND number_type = 'VIP_PRIVATE'
+         AND (vip_expires_at IS NULL OR vip_expires_at > now())
+       ORDER BY country, phone_number`,
       [req.user.id]
     );
     const numbers = result.rows.map((row) => ({
@@ -1287,10 +1288,12 @@ app.get("/api/numbers", authenticate, async (req, res, next) => {
       dialingCode: row.dialing_code,
       number: row.phone_number,
       flag: row.flag,
-      label: row.number_type,
-      active: row.active
+      label: "VIP_PRIVATE",
+      active: row.active,
+      is_vip: true,
+      tier: "vip",
+      productId: VIP_PRODUCT_ID
     }));
-    if (STAGING_SHARED_FREE_NUMBERS_ENABLED) numbers.unshift(STAGING_SHARED_FREE_NUMBER);
     return res.json({
       numbers
     });
@@ -1299,200 +1302,36 @@ app.get("/api/numbers", authenticate, async (req, res, next) => {
   }
 });
 
-app.post("/api/numbers/unlock-vip", authenticate, async (req, res, next) => {
-  const numberId = String(req.body?.numberId || "").trim();
-  if (!numberId) return res.status(400).json({ error: "Select an available VIP number." });
-
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const user = await client.query(
-      "SELECT credits FROM users WHERE id = $1 FOR UPDATE",
-      [req.user.id]
-    );
-    if (user.rowCount === 0) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ error: "User not found." });
-    }
-    if (user.rows[0].credits < VIP_CREDIT_COST) {
-      await client.query("ROLLBACK");
-      return res.status(402).json({ error: "You need 50 credits to unlock a VIP number." });
-    }
-
-    const number = await client.query(
-      `SELECT id, telnyx_phone_number_id
-       FROM phone_numbers
-       WHERE id = $1 AND user_id IS NULL AND active AND number_type = 'VIP_PRIVATE'
-         AND telnyx_phone_number_id IS NOT NULL
-         AND (vip_expires_at IS NULL OR vip_expires_at > now())
-       FOR UPDATE`,
-      [numberId]
-    );
-    if (number.rowCount === 0) {
-      await client.query("ROLLBACK");
-      return res.status(409).json({ error: "The selected VIP number is no longer available." });
-    }
-
-    let sipAccount = null;
-    if (isSipProvisioningConfigured()) {
-      sipAccount = await ensureTelnyxSipAccount(req.user.id);
-    }
-    if (sipAccount && number.rows[0].telnyx_phone_number_id) {
-      await updatePhoneNumberConnection(
-        number.rows[0].telnyx_phone_number_id,
-        sipAccount.connectionId
-      );
-    }
-    await client.query(
-      `UPDATE phone_numbers
-       SET user_id = $1, telnyx_connection_id = $2,
-           vip_expires_at = now() + interval '30 days'
-       WHERE id = $3`,
-      [req.user.id, sipAccount ? sipAccount.connectionId : null, numberId]
-    );
-    await client.query(
-      "UPDATE users SET credits = credits - $1 WHERE id = $2",
-      [VIP_CREDIT_COST, req.user.id]
-    );
-    await client.query("COMMIT");
-    res.json({ success: true });
-  } catch (error) {
-    await client.query("ROLLBACK");
-    next(error);
-  } finally {
-    client.release();
-  }
+app.post(["/api/numbers/unlock-vip", "/api/vip/purchase"], authenticate, (_req, res) => {
+  return res.status(410).json({
+    error: "VIP SIM numbers must be purchased through Google Play Billing."
+  });
 });
 
 async function getVipNumbersHandler(_req, res, next) {
   try {
-    const countries = ["US", "GB", "CA", "DK", "PR"];
-    let providerNumbers = [];
-    try {
-      providerNumbers = await getAvailablePhoneNumbers(countries);
-    } catch (error) {
-      console.error("Unable to fetch live Telnyx VIP numbers:", error.message);
-    }
-
-    const providerDatabaseIds = new Map();
-    for (const number of providerNumbers) {
-      const normalizedNumber = normalizePhoneNumber(number.phoneNumber);
-      const upserted = await pool.query(
-        `INSERT INTO phone_numbers
-         (id, phone_number, country, city, dialing_code, flag, number_type,
-          telnyx_phone_number_id, active)
-         VALUES ($1, $2, $3, $4, $5, $6, 'VIP_PRIVATE', $7, true)
-         ON CONFLICT (phone_number) DO UPDATE SET
-           country = EXCLUDED.country,
-           city = EXCLUDED.city,
-           dialing_code = EXCLUDED.dialing_code,
-           flag = EXCLUDED.flag,
-           number_type = 'VIP_PRIVATE',
-           telnyx_phone_number_id = EXCLUDED.telnyx_phone_number_id,
-           user_id = NULL,
-           telnyx_connection_id = NULL,
-           vip_expires_at = NULL,
-           active = true
-         RETURNING id`,
-        [
-          `telnyx-${number.telnyxPhoneNumberId}`,
-          number.phoneNumber,
-          number.country,
-          number.city,
-          number.dialingCode,
-          number.flag,
-          number.telnyxPhoneNumberId
-        ]
-      );
-      providerDatabaseIds.set(normalizedNumber, upserted.rows[0]?.id || `telnyx-${number.telnyxPhoneNumberId}`);
-    }
-
     const databaseNumbers = await pool.query(
       `SELECT id, country, city, dialing_code, phone_number, flag
        FROM phone_numbers
-       WHERE user_id IS NULL AND active AND number_type = 'VIP_PRIVATE'
+       WHERE user_id IS NULL AND active AND number_type IN ('FREE_POOL', 'VIP_PRIVATE')
          AND telnyx_phone_number_id IS NOT NULL
          AND (vip_expires_at IS NULL OR vip_expires_at > now())
        ORDER BY created_at, id`
     );
-
-    const fallbackPool = new Map();
-    for (const row of databaseNumbers.rows) {
-      const number = normalizePhoneNumber(row.phone_number);
-      if (!number) continue;
-      const countryCode = countries.find((code) => COUNTRY_DETAILS[code].name === row.country);
-
-      if (countryCode) fallbackPool.set(number, {
-        id: row.id,
-        countryCode,
-        country: row.country,
-        city: row.city,
-        dialingCode: row.dialing_code,
-        number,
-        flag: row.flag
-      });
-    }
-
-    const merged = [];
-    const usedNumbers = new Set();
-    for (const number of providerNumbers) {
-      const normalizedNumber = normalizePhoneNumber(number.phoneNumber);
-      if (!normalizedNumber || usedNumbers.has(normalizedNumber)) continue;
-      usedNumbers.add(normalizedNumber);
-      merged.push({
-        id: providerDatabaseIds.get(normalizedNumber) || `telnyx-${number.telnyxPhoneNumberId}`,
-        country: number.country,
-        city: number.city,
-        dialingCode: number.dialingCode,
-        number: normalizedNumber,
-        flag: number.flag
-      });
-    }
-
-    for (const countryCode of countries) {
-      const detail = COUNTRY_DETAILS[countryCode];
-      let countryCount = merged.filter((number) => number.country === detail.name).length;
-      for (const fallback of fallbackPool.values()) {
-        if (countryCount >= 2) break;
-        if (fallback.countryCode !== countryCode || usedNumbers.has(fallback.number)) continue;
-        usedNumbers.add(fallback.number);
-        merged.push({
-          id: fallback.id,
-          country: fallback.country,
-          city: fallback.city,
-          dialingCode: fallback.dialingCode,
-          number: fallback.number,
-          flag: fallback.flag
-        });
-        countryCount += 1;
-      }
-    }
-
-    for (const countryCode of countries) {
-      const detail = COUNTRY_DETAILS[countryCode];
-      let countryCount = merged.filter((number) => number.country === detail.name).length;
-      for (const fallbackNumber of VIP_COUNTRY_FALLBACKS[countryCode] || []) {
-        if (countryCount >= 2) break;
-        const normalizedNumber = normalizePhoneNumber(fallbackNumber);
-        if (!normalizedNumber || usedNumbers.has(normalizedNumber)) continue;
-        usedNumbers.add(normalizedNumber);
-        merged.push({
-          id: `vip-fallback-${countryCode}-${normalizedNumber}`,
-          country: detail.name,
-          city: "Available",
-          dialingCode: detail.dialingCode,
-          number: normalizedNumber,
-          flag: String.fromCodePoint(
-            0x1f1e6 + countryCode.charCodeAt(0) - 65,
-            0x1f1e6 + countryCode.charCodeAt(1) - 65
-          )
-        });
-        countryCount += 1;
-      }
-    }
+    const numbers = databaseNumbers.rows.map((row) => ({
+      id: row.id,
+      country: row.country,
+      city: row.city,
+      dialingCode: row.dialing_code,
+      number: row.phone_number,
+      flag: row.flag,
+      is_vip: true,
+      tier: "vip",
+      productId: VIP_PRODUCT_ID
+    }));
 
     res.set("Cache-Control", "no-store");
-    res.json({ numbers: merged });
+    res.json({ numbers });
   } catch (error) {
     next(error);
   }
@@ -1502,90 +1341,17 @@ app.get("/api/vip/numbers", authenticate, getVipNumbersHandler);
 app.get("/api/vip/available", authenticate, getVipNumbersHandler);
 app.get("/api/numbers/vip", authenticate, getVipNumbersHandler);
 
-app.post("/api/vip/purchase", authenticate, async (req, res, next) => {
-  const { numberId } = req.body;
-  if (!numberId) return res.status(400).json({ error: "Number ID is required." });
-
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-
-    // 1. Verify number availability
-    const resNum = await client.query(
-      `SELECT id, telnyx_phone_number_id, phone_number
-       FROM phone_numbers
-       WHERE id = $1 AND user_id IS NULL AND active AND number_type = 'VIP_PRIVATE'
-         AND telnyx_phone_number_id IS NOT NULL
-         AND (vip_expires_at IS NULL OR vip_expires_at > now())
-       FOR UPDATE`,
-      [numberId]
-    );
-
-    if (resNum.rowCount === 0) {
-      await client.query("ROLLBACK");
-      return res.status(409).json({ error: "The selected VIP number is no longer available." });
-    }
-
-    const number = resNum.rows[0];
-
-    // 2. Assign to user
-    await client.query(
-      "UPDATE phone_numbers SET user_id = $1 WHERE id = $2",
-      [req.user.id, numberId]
-    );
-
-    // 3. Update connection
-    if (isSipProvisioningConfigured()) {
-       const sipAccount = await ensureTelnyxSipAccount(req.user.id);
-       await updatePhoneNumberConnection(
-         number.telnyx_phone_number_id,
-         sipAccount.connectionId
-       );
-    }
-
-    await client.query("COMMIT");
-    res.json({ success: true });
-  } catch (error) {
-    await client.query("ROLLBACK");
-    next(error);
-  } finally {
-    client.release();
-  }
-});
-
-app.post(["/api/numbers/claim-free", "/api/numbers/claim"], authenticate, async (req, res, next) => {
-  try {
-    const result = await pool.query(
-      `SELECT id, country, city, dialing_code, phone_number, flag, active
-       FROM phone_numbers
-       WHERE active AND number_type IN ('FREE_POOL', 'FREE_ASSIGNED')
-       ORDER BY CASE number_type WHEN 'FREE_POOL' THEN 0 ELSE 1 END,
-                created_at, phone_number
-       LIMIT 1`
-    );
-    if (result.rowCount === 0) {
-      return res.status(409).json({ error: "No free numbers are currently available." });
-    }
-
-    const row = result.rows[0];
-    return res.json({ number: {
-      id: row.id,
-      country: row.country,
-      city: row.city,
-      dialingCode: row.dialing_code,
-      number: row.phone_number,
-      flag: row.flag,
-      label: "FREE_ASSIGNED",
-      active: row.active,
-      mode: "PUBLIC_POOL"
-    } });
-  } catch (error) {
-    return next(error);
-  }
+app.post(["/api/numbers/claim-free", "/api/numbers/claim"], authenticate, (_req, res) => {
+  return res.status(410).json({
+    error: "Free SIM claiming is disabled. Choose a VIP SIM and purchase it through Google Play."
+  });
 });
 
 app.get("/api/messages", authenticate, async (req, res, next) => {
   try {
+    if (!await userHasActiveVipNumber(req.user.id)) {
+      return res.status(403).json({ error: "Purchase an active VIP SIM to unlock the OTP Vault." });
+    }
     const result = await pool.query(
       `SELECT id, sender, body_ciphertext, body_iv, body_tag, code_ciphertext,
               code_iv, code_tag, created_at
@@ -1995,10 +1761,15 @@ app.post("/api/store/verify-vip", authenticate, async (req, res, next) => {
 
     const tokenHash = crypto.createHash("sha256").update(purchaseToken).digest("hex");
     const saved = await pool.query(
-      `INSERT INTO vip_purchases (purchase_token_hash, user_id, product_id, status)
-       VALUES ($1, $2, $3, 'pending_provision')
-       ON CONFLICT (purchase_token_hash) DO NOTHING`,
-      [tokenHash, req.user.id, productId]
+      `INSERT INTO vip_purchases
+       (purchase_token_hash, user_id, product_id, requested_number_id, status)
+       VALUES ($1, $2, $3, $4, 'pending_provision')
+       ON CONFLICT (purchase_token_hash) DO UPDATE
+       SET requested_number_id = COALESCE(EXCLUDED.requested_number_id, vip_purchases.requested_number_id)
+       WHERE vip_purchases.user_id = EXCLUDED.user_id
+         AND vip_purchases.product_id = EXCLUDED.product_id
+         AND vip_purchases.status = 'pending_provision'`,
+      [tokenHash, req.user.id, productId, requestedNumberId]
     );
     if (saved.rowCount === 0) {
       const existing = await pool.query(
@@ -2142,9 +1913,8 @@ const errorHandler = (error, _req, res, _next) => {
 app.use(errorHandler);
 
 async function retryPendingVipPurchases() {
-  if (process.env.AUTO_PROVISION_TELNYX !== "true") return;
   const pending = await pool.query(
-    `SELECT purchase_token_hash, user_id, product_id
+    `SELECT purchase_token_hash, user_id, product_id, requested_number_id
      FROM vip_purchases
      WHERE status = 'pending_provision'
      ORDER BY created_at
@@ -2155,7 +1925,8 @@ async function retryPendingVipPurchases() {
       await fulfillVipPurchase({
         tokenHash: purchase.purchase_token_hash,
         userId: purchase.user_id,
-        productId: purchase.product_id
+        productId: purchase.product_id,
+        requestedNumberId: purchase.requested_number_id
       });
     } catch (error) {
       console.error(
@@ -2167,6 +1938,19 @@ async function retryPendingVipPurchases() {
 
 async function start() {
   await pool.query(schema);
+  await pool.query(
+    `UPDATE phone_numbers
+     SET number_type = 'VIP_PRIVATE', is_vip = true, tier = 'vip', product_id = $1
+     WHERE user_id IS NULL AND active AND number_type = 'FREE_POOL'
+       AND telnyx_phone_number_id IS NOT NULL`,
+    [VIP_PRODUCT_ID]
+  );
+  await pool.query(
+    `UPDATE phone_numbers
+     SET is_vip = true, tier = 'vip', product_id = $1
+     WHERE number_type = 'VIP_PRIVATE'`,
+    [VIP_PRODUCT_ID]
+  );
   await pool.query("DELETE FROM sms_messages WHERE created_at < now() - interval '24 hours'");
   await pool.query("DELETE FROM webhook_nonces WHERE received_at < now() - interval '24 hours'");
   await pool.query("DELETE FROM phone_auth_challenges WHERE expires_at < now()");
