@@ -302,7 +302,7 @@ async function getAvailablePhoneNumbers(countries) {
 }
 
 async function searchAvailablePhoneNumbers(countryCode, {
-  limit = 15,
+  limit = 25,
   locality,
   administrativeArea
 } = {}) {

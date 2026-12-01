@@ -18,8 +18,10 @@ test("Telnyx VIP search requests a country-specific voice/SMS list and maps real
   const originalApiKey = process.env.TELNYX_API_KEY;
   process.env.TELNYX_API_KEY = "test-api-key";
   let requestUrl;
-  global.fetch = async (url) => {
+  let requestOptions;
+  global.fetch = async (url, options) => {
     requestUrl = new URL(String(url));
+    requestOptions = options;
     return new Response(JSON.stringify({
       data: [{
         phone_number: "+442079460123",
@@ -37,8 +39,9 @@ test("Telnyx VIP search requests a country-specific voice/SMS list and maps real
     });
     assert.equal(requestUrl.pathname, "/v2/available_phone_numbers");
     assert.equal(requestUrl.searchParams.get("filter[country_code]"), "GB");
-    assert.equal(requestUrl.searchParams.get("filter[limit]"), "15");
+    assert.equal(requestUrl.searchParams.get("filter[limit]"), "25");
     assert.equal(requestUrl.searchParams.get("filter[phone_number_type]"), "local");
+    assert.equal(requestOptions.headers.Authorization, "Bearer test-api-key");
     assert.equal(requestUrl.searchParams.get("filter[locality]"), "London");
     assert.equal(requestUrl.searchParams.get("filter[administrative_area]"), "Greater London");
     assert.deepEqual(requestUrl.searchParams.getAll("filter[features][]"), ["voice", "sms"]);

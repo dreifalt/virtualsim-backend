@@ -200,26 +200,29 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
   process.env.TELNYX_API_KEY = "test-api-key";
   let numberCounter = 0;
   const telnyxRequests = [];
-  global.fetch = async (url) => {
+  global.fetch = async (url, options = {}) => {
     const requestUrl = new URL(String(url));
-    telnyxRequests.push(requestUrl);
+    telnyxRequests.push({ url: requestUrl, options });
     const countryCode = requestUrl.searchParams.get("filter[country_code]");
     const locality = requestUrl.searchParams.get("filter[locality]");
     const administrativeArea = requestUrl.searchParams.get("filter[administrative_area]");
-    const city = locality || (administrativeArea === "TX" ? "Dallas" : "San Juan");
+    const city = locality || ({ US: "Dallas", CA: "Toronto", PR: "San Juan" }[countryCode] || "");
     const records = [];
-    for (let index = 0; index < 5; index += 1) {
+    for (let index = 0; index < 10; index += 1) {
       numberCounter += 1;
       const number = `+1${String(2025550000 + numberCounter).padStart(10, "0")}`;
-      records.push({
+      const record = {
         phone_number: number,
         locality: city,
-        region: administrativeArea,
-        cost_information: {
-          monthly_cost: index === 3 ? "1.01" : "0.99",
-          upfront_cost: index === 4 ? "1.01" : "0.50"
-        }
-      });
+        region: administrativeArea || ({ US: "TX", CA: "ON", PR: "PR" }[countryCode] || ""),
+      };
+      if (index !== 2) {
+        record.cost_information = {
+          ...(index !== 1 ? { monthly_cost: index === 8 ? "1.01" : "0.99" } : { monthly_cost: null }),
+          ...(index !== 1 ? { upfront_cost: index === 9 ? "1.01" : "0.50" } : { upfront_cost: null })
+        };
+      }
+      records.push(record);
     }
     return new Response(JSON.stringify({
       data: records
@@ -234,6 +237,7 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
       const numbers = (await response.json()).numbers;
       assert.equal(response.status, 200);
       assert.ok(numbers.length >= 20);
+      assert.equal(numbers.length, 24);
       assert.ok(numbers.every((number) => ["US", "CA", "PR"].includes(number.countryCode)));
       assert.ok(numbers.every((number) =>
         number.is_vip &&
@@ -246,10 +250,13 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
         number.state &&
         number.flag
       ));
-      assert.equal(telnyxRequests.length, 11);
+      assert.deepEqual(telnyxRequests.map((request) =>
+        request.url.searchParams.get("filter[country_code]")
+      ).sort(), ["CA", "PR", "US"]);
       assert.ok(telnyxRequests.every((request) =>
-        request.searchParams.get("filter[phone_number_type]") === "local" &&
-        request.searchParams.get("filter[limit]") === "15"
+        request.url.searchParams.get("filter[phone_number_type]") === "local" &&
+        request.url.searchParams.get("filter[limit]") === "25" &&
+        request.options.headers.Authorization === "Bearer test-api-key"
       ));
 
       const cityResponse = await originalFetch(`${baseUrl}/api/numbers/available?city=TORONTO`, {
@@ -260,9 +267,10 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
       assert.ok(cityNumbers.length > 0);
       assert.ok(cityNumbers.every((number) => number.countryCode === "CA" && number.cityKey === "TORONTO"));
       assert.equal(
-        telnyxRequests.at(-1).searchParams.get("filter[administrative_area]"),
+        telnyxRequests.at(-1).url.searchParams.get("filter[administrative_area]"),
         "ON"
       );
+      assert.equal(telnyxRequests.at(-1).url.searchParams.get("filter[limit]"), "25");
 
       const restrictedResponse = await originalFetch(`${baseUrl}/api/numbers/available?country_code=GB`, {
         headers: { authorization: `Bearer ${authToken}` }
@@ -271,6 +279,63 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
     });
   } finally {
     global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
+
+test("live VIP catalog logs empty results and returns the Android response shape", async () => {
+  const originalFetch = global.fetch;
+  const originalConsoleError = console.error;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  const loggedErrors = [];
+  process.env.TELNYX_API_KEY = "test-api-key";
+  global.fetch = async () => new Response(JSON.stringify({ data: [] }), {
+    status: 200,
+    headers: { "content-type": "application/json" }
+  });
+  console.error = (...args) => loggedErrors.push(args);
+
+  try {
+    await withServer(async (baseUrl) => {
+      const response = await originalFetch(`${baseUrl}/api/numbers/available`, {
+        headers: { authorization: `Bearer ${authToken}` }
+      });
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { numbers: [] });
+      assert.ok(loggedErrors.some((args) => String(args[0]).includes("returned 0 affordable numbers")));
+    });
+  } finally {
+    global.fetch = originalFetch;
+    console.error = originalConsoleError;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
+
+test("live VIP catalog logs Telnyx failures and returns an API error", async () => {
+  const originalFetch = global.fetch;
+  const originalConsoleError = console.error;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  const loggedErrors = [];
+  process.env.TELNYX_API_KEY = "test-api-key";
+  global.fetch = async () => new Response(JSON.stringify({ errors: [{ detail: "Request rejected" }] }), {
+    status: 400,
+    headers: { "content-type": "application/json" }
+  });
+  console.error = (...args) => loggedErrors.push(args);
+
+  try {
+    await withServer(async (baseUrl) => {
+      const response = await originalFetch(`${baseUrl}/api/numbers/available`, {
+        headers: { authorization: `Bearer ${authToken}` }
+      });
+      assert.equal(response.status, 502);
+      assert.ok(loggedErrors.some((args) => String(args[0]).includes("search failed for US")));
+    });
+  } finally {
+    global.fetch = originalFetch;
+    console.error = originalConsoleError;
     if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
     else process.env.TELNYX_API_KEY = originalApiKey;
   }
