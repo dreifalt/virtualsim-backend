@@ -13,6 +13,7 @@ process.env.DATA_ENCRYPTION_KEY = crypto.randomBytes(32).toString("base64");
 process.env.NODE_ENV = "staging";
 process.env.STAGING_SHARED_FREE_NUMBERS = "true";
 process.env.STAGING_AD_REWARD_FALLBACK = "true";
+process.env.VIP_CATALOG_SEARCH_TIMEOUT_MS = "50";
 
 let credits = 0;
 let fallbackGranted = false;
@@ -255,7 +256,7 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
       ).sort(), ["CA", "PR", "US"]);
       assert.ok(telnyxRequests.every((request) =>
         request.url.searchParams.get("filter[phone_number_type]") === "local" &&
-        request.url.searchParams.get("filter[limit]") === "25" &&
+        request.url.searchParams.get("filter[limit]") === "20" &&
         request.options.headers.Authorization === "Bearer test-api-key"
       ));
 
@@ -270,7 +271,7 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
         telnyxRequests.at(-1).url.searchParams.get("filter[administrative_area]"),
         "ON"
       );
-      assert.equal(telnyxRequests.at(-1).url.searchParams.get("filter[limit]"), "25");
+      assert.equal(telnyxRequests.at(-1).url.searchParams.get("filter[limit]"), "20");
 
       const restrictedResponse = await originalFetch(`${baseUrl}/api/numbers/available?country_code=GB`, {
         headers: { authorization: `Bearer ${authToken}` }
@@ -298,7 +299,7 @@ test("live VIP catalog logs empty results and returns the Android response shape
 
   try {
     await withServer(async (baseUrl) => {
-      const response = await originalFetch(`${baseUrl}/api/numbers/available`, {
+      const response = await originalFetch(`${baseUrl}/api/numbers/available?country_code=PR`, {
         headers: { authorization: `Bearer ${authToken}` }
       });
       assert.equal(response.status, 200);
@@ -327,15 +328,72 @@ test("live VIP catalog logs Telnyx failures and returns an API error", async () 
 
   try {
     await withServer(async (baseUrl) => {
-      const response = await originalFetch(`${baseUrl}/api/numbers/available`, {
+      const response = await originalFetch(`${baseUrl}/api/numbers/available?country_code=CA`, {
         headers: { authorization: `Bearer ${authToken}` }
       });
       assert.equal(response.status, 502);
-      assert.ok(loggedErrors.some((args) => String(args[0]).includes("search failed for US")));
+      assert.ok(loggedErrors.some((args) => String(args[0]).includes("search failed for CA")));
     });
   } finally {
     global.fetch = originalFetch;
     console.error = originalConsoleError;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
+
+test("live VIP catalog serves cached results when Telnyx is empty or slow", async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  process.env.TELNYX_API_KEY = "test-api-key";
+  let returnEmpty = false;
+  let delayResponse = false;
+  let numberCounter = 0;
+  global.fetch = async () => {
+    if (returnEmpty) {
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    if (delayResponse) await new Promise((resolve) => setTimeout(resolve, 200));
+    numberCounter += 1;
+    return new Response(JSON.stringify({
+      data: [{
+        phone_number: `+121255501${String(numberCounter).padStart(2, "0")}`,
+        locality: "New York",
+        region: "NY",
+        cost_information: null
+      }]
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  try {
+    await withServer(async (baseUrl) => {
+      const url = `${baseUrl}/api/numbers/available?country_code=US`;
+      const headers = { authorization: `Bearer ${authToken}` };
+      const initialResponse = await originalFetch(url, { headers });
+      const initialBody = await initialResponse.json();
+      assert.equal(initialResponse.status, 200);
+      assert.equal(initialResponse.headers.get("x-vip-catalog-source"), "live");
+      assert.equal(initialBody.numbers.length, 1);
+
+      returnEmpty = true;
+      const fallbackResponse = await originalFetch(url, { headers });
+      const fallbackBody = await fallbackResponse.json();
+      assert.equal(fallbackResponse.status, 200);
+      assert.equal(fallbackResponse.headers.get("x-vip-catalog-source"), "stale-cache");
+      assert.deepEqual(fallbackBody.numbers, initialBody.numbers);
+
+      returnEmpty = false;
+      delayResponse = true;
+      const slowResponse = await originalFetch(url, { headers });
+      assert.equal(slowResponse.status, 200);
+      assert.equal(slowResponse.headers.get("x-vip-catalog-source"), "stale-cache");
+      assert.deepEqual((await slowResponse.json()).numbers, initialBody.numbers);
+    });
+  } finally {
+    global.fetch = originalFetch;
     if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
     else process.env.TELNYX_API_KEY = originalApiKey;
   }

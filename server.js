@@ -38,6 +38,16 @@ const {
 const { Resend } = require("resend");
 const nodemailer = require("nodemailer");
 const SAFE_COUNTRIES = Object.freeze(["US", "CA", "PR"]);
+const configuredVipCatalogSearchTimeoutMs = Number.parseInt(
+  process.env.VIP_CATALOG_SEARCH_TIMEOUT_MS || "",
+  10
+);
+const VIP_CATALOG_SEARCH_TIMEOUT_MS =
+  Number.isSafeInteger(configuredVipCatalogSearchTimeoutMs) && configuredVipCatalogSearchTimeoutMs > 0
+    ? Math.min(configuredVipCatalogSearchTimeoutMs, 30000)
+    : 8000;
+const vipCatalogCache = new Map();
+const vipCatalogRefreshes = new Map();
 const SAFE_CITY_SEARCHES = Object.freeze([
   { key: "NEW_YORK", countryCode: "US", city: "New York", locality: "New York", administrativeArea: "NY" },
   { key: "LOS_ANGELES", countryCode: "US", city: "Los Angeles", locality: "Los Angeles", administrativeArea: "CA" },
@@ -622,6 +632,29 @@ function isDollarOneNumber(number) {
   };
   return isAtMostOneDollarOrUnspecified(number.monthlyCost) &&
     isAtMostOneDollarOrUnspecified(number.upfrontCost);
+}
+
+function vipCatalogEntry(number, citySearch) {
+  return {
+    id: number.phoneNumber,
+    phoneNumber: number.phoneNumber,
+    phone_number: number.phoneNumber,
+    country: number.country,
+    country_name: number.country,
+    countryCode: number.countryCode,
+    country_code: number.countryCode,
+    cityKey: citySearch ? citySearch.key : "ALL",
+    city: number.city || (citySearch && citySearch.city) || "",
+    locality: number.locality,
+    region: number.region || (citySearch && citySearch.administrativeArea) || "",
+    state: number.region || (citySearch && citySearch.administrativeArea) || "",
+    dialingCode: number.dialingCode,
+    flag: number.flag,
+    number: number.phoneNumber,
+    is_vip: true,
+    tier: "vip",
+    productId: VIP_PRODUCT_ID
+  };
 }
 
 function safeCitySearches(countryCode, cityKey = "ALL") {
@@ -1550,70 +1583,133 @@ app.get("/api/numbers/available", authenticate, async (req, res, next) => {
       ? [{ countryCode: selectedCity.countryCode, citySearch: selectedCity }]
       : (countryCode === "ALL" ? SAFE_COUNTRIES : [countryCode])
         .map((code) => ({ countryCode: code, citySearch: null }));
-    const searchResults = await Promise.all(searches.map(async (search) => {
-      try {
-        return {
-          status: "fulfilled",
-          value: {
-            ...search,
-            numbers: await searchAvailablePhoneNumbers(search.countryCode, {
-              limit: 25,
+    const cacheKey = `${countryCode}:${cityKey}`;
+    const cachedNumbers = vipCatalogCache.get(cacheKey);
+    const respond = (numbers, source) => {
+      res.set("Cache-Control", "no-store");
+      res.set("X-VIP-Catalog-Source", source);
+      return res.json({ numbers });
+    };
+
+    let refreshPromise = vipCatalogRefreshes.get(cacheKey);
+    if (!refreshPromise) {
+      refreshPromise = (async () => {
+        const liveNumbersByCountry = new Map();
+        const searchResults = await Promise.all(searches.map(async (search) => {
+          try {
+            const available = await searchAvailablePhoneNumbers(search.countryCode, {
+              limit: 20,
               ...(search.citySearch ? {
                 locality: search.citySearch.locality,
                 administrativeArea: search.citySearch.administrativeArea
               } : {})
-            })
+            });
+            const numbers = available
+              .filter(isDollarOneNumber)
+              .map((number) => vipCatalogEntry(number, search.citySearch));
+            if (numbers.length > 0) {
+              liveNumbersByCountry.set(search.countryCode, numbers);
+              const mergedNumbers = new Map(
+                (vipCatalogCache.get(cacheKey) || [])
+                  .filter((number) => !liveNumbersByCountry.has(number.countryCode))
+                  .map((number) => [number.phoneNumber, number])
+              );
+              for (const countryNumbers of liveNumbersByCountry.values()) {
+                for (const number of countryNumbers) {
+                  mergedNumbers.set(number.phoneNumber, number);
+                }
+              }
+              vipCatalogCache.set(cacheKey, [...mergedNumbers.values()]);
+            }
+            return {
+              status: "fulfilled",
+              value: { ...search, numbers, rawCount: available.length }
+            };
+          } catch (reason) {
+            return { status: "rejected", reason, countryCode: search.countryCode };
           }
-        };
-      } catch (reason) {
-        return { status: "rejected", reason, countryCode: search.countryCode };
-      }
-    }));
-    const uniqueNumbers = new Map();
-    const failedSearches = [];
-    for (const result of searchResults) {
-      if (result.status === "rejected") {
-        failedSearches.push(result);
-        console.error(`Telnyx VIP number search failed for ${result.countryCode}.`, result.reason.message);
-        continue;
-      }
-      const { citySearch, numbers } = result.value;
-      if (numbers.length === 0) {
-        console.error(`Telnyx VIP number search returned 0 numbers for ${result.value.countryCode}.`);
-      }
-      for (const number of numbers) {
-        if (!isDollarOneNumber(number)) continue;
-        if (uniqueNumbers.has(number.phoneNumber)) continue;
-        uniqueNumbers.set(number.phoneNumber, {
-          id: number.phoneNumber,
-          phoneNumber: number.phoneNumber,
-          phone_number: number.phoneNumber,
-          country: number.country,
-          country_name: number.country,
-          countryCode: number.countryCode,
-          country_code: number.countryCode,
-          cityKey: citySearch ? citySearch.key : "ALL",
-          city: number.city || (citySearch && citySearch.city) || "",
-          locality: number.locality,
-          region: number.region || (citySearch && citySearch.administrativeArea) || "",
-          state: number.region || (citySearch && citySearch.administrativeArea) || "",
-          dialingCode: number.dialingCode,
-          flag: number.flag,
-          number: number.phoneNumber,
-          is_vip: true,
-          tier: "vip",
-          productId: VIP_PRODUCT_ID
+        }));
+        const uniqueNumbers = new Map();
+        const failedSearches = [];
+        for (const result of searchResults) {
+          if (result.status === "rejected") {
+            failedSearches.push(result);
+            console.error(`Telnyx VIP number search failed for ${result.countryCode}.`, result.reason.message);
+            continue;
+          }
+          const { countryCode: resultCountry, numbers, rawCount } = result.value;
+          if (rawCount === 0) {
+            console.error(`Telnyx VIP number search returned 0 numbers for ${resultCountry}.`);
+          } else if (numbers.length === 0) {
+            console.error(`Telnyx VIP number search returned 0 affordable numbers for ${resultCountry}.`);
+          }
+          for (const number of numbers) {
+            if (uniqueNumbers.has(number.phoneNumber)) continue;
+            uniqueNumbers.set(number.phoneNumber, number);
+          }
+        }
+        if (failedSearches.length === searches.length) {
+          throw failedSearches[0].reason;
+        }
+        const numbers = [...uniqueNumbers.values()];
+        if (numbers.length === 0) {
+          console.error(`Telnyx VIP number search returned 0 affordable numbers for ${searches.map(({ countryCode: code }) => code).join(", ")}.`);
+        }
+        return { numbers, complete: failedSearches.length === 0 };
+      })()
+        .then((result) => {
+          if (result.complete && result.numbers.length > 0) {
+            vipCatalogCache.set(cacheKey, result.numbers);
+          }
+          return result;
+        })
+        .finally(() => {
+          if (vipCatalogRefreshes.get(cacheKey) === refreshPromise) {
+            vipCatalogRefreshes.delete(cacheKey);
+          }
         });
+      vipCatalogRefreshes.set(cacheKey, refreshPromise);
+    }
+
+    let timeoutId;
+    const timeoutResult = new Promise((resolve) => {
+      timeoutId = setTimeout(
+        () => resolve({ type: "timeout" }),
+        VIP_CATALOG_SEARCH_TIMEOUT_MS
+      );
+    });
+    const result = await Promise.race([
+      refreshPromise.then(
+        (value) => ({ type: "success", value }),
+        (error) => ({ type: "error", error })
+      ),
+      timeoutResult
+    ]);
+    clearTimeout(timeoutId);
+
+    if (result.type === "timeout") {
+      console.error(`Telnyx VIP number search exceeded ${VIP_CATALOG_SEARCH_TIMEOUT_MS}ms.`);
+      const fallbackNumbers = vipCatalogCache.get(cacheKey) || cachedNumbers;
+      if (fallbackNumbers && fallbackNumbers.length > 0) {
+        return respond(fallbackNumbers, "stale-cache");
+      }
+      return next(new TelnyxApiError(503, "Live VIP numbers are temporarily slow to load. Please try again."));
+    }
+    if (result.type === "error") {
+      console.error("Telnyx VIP number search failed.", result.error.message);
+      const fallbackNumbers = vipCatalogCache.get(cacheKey) || cachedNumbers;
+      if (fallbackNumbers && fallbackNumbers.length > 0) {
+        return respond(fallbackNumbers, "stale-cache");
+      }
+      return next(result.error);
+    }
+    if (!result.value.complete || result.value.numbers.length === 0) {
+      const fallbackNumbers = vipCatalogCache.get(cacheKey) || cachedNumbers;
+      if (fallbackNumbers && fallbackNumbers.length > 0) {
+        return respond(fallbackNumbers, "stale-cache");
       }
     }
-    if (failedSearches.length === searches.length) {
-      return next(failedSearches[0].reason);
-    }
-    if (uniqueNumbers.size === 0) {
-      console.error(`Telnyx VIP number search returned 0 affordable numbers for ${searches.map(({ countryCode: code }) => code).join(", ")}.`);
-    }
-    res.set("Cache-Control", "no-store");
-    return res.json({ numbers: [...uniqueNumbers.values()] });
+    return respond(result.value.numbers, "live");
   } catch (error) {
     return next(error);
   }
