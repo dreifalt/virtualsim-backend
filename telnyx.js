@@ -25,6 +25,7 @@ const COUNTRY_DETAILS = Object.freeze({
   PT: { name: "Portugal", dialingCode: "+351" },
   PR: { name: "Puerto Rico", dialingCode: "+1" }
 });
+const VIP_SEARCH_COUNTRIES = Object.freeze(["US", "CA", "PR"]);
 
 class TelnyxApiError extends Error {
   constructor(status, message) {
@@ -300,6 +301,90 @@ async function getAvailablePhoneNumbers(countries) {
   return numbers;
 }
 
+async function searchAvailablePhoneNumbers(countryCode, {
+  limit = 15,
+  locality,
+  administrativeArea
+} = {}) {
+  const code = String(countryCode || "").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) throw new TypeError("Country code must be a two-letter ISO code.");
+  const country = COUNTRY_DETAILS[code] || {
+    name: new Intl.DisplayNames(["en"], { type: "region" }).of(code) || code,
+    dialingCode: ""
+  };
+
+  const query = new URLSearchParams({
+    "filter[country_code]": code,
+    "filter[limit]": String(limit),
+    "filter[phone_number_type]": "local"
+  });
+  if (locality) query.set("filter[locality]", locality);
+  if (administrativeArea) query.set("filter[administrative_area]", administrativeArea);
+  query.append("filter[features][]", "voice");
+  query.append("filter[features][]", "sms");
+  const response = await telnyxRequest(`/available_phone_numbers?${query}`);
+  if (!response || !Array.isArray(response.data)) {
+    throw new TelnyxApiError(502, "Telnyx returned an invalid available-phone-number inventory.");
+  }
+
+  return response.data.flatMap((record) => {
+    let phoneNumber;
+    try {
+      phoneNumber = normalizePhoneNumber(record.phone_number || record.phoneNumber);
+    } catch (error) {
+      if (error instanceof TypeError) return [];
+      throw error;
+    }
+    if (!phoneNumber) return [];
+    const regionInformation = Array.isArray(record.region_information)
+      ? record.region_information
+        .map((item) => String(item && (item.region_name || item.region) || "").trim())
+        .filter(Boolean)
+        .join(", ")
+      : "";
+    const locality = String(record.locality || record.city || "").slice(0, 80);
+    const region = String(record.region || record.administrative_area || regionInformation).slice(0, 80);
+    const costInformation = record.cost_information && typeof record.cost_information === "object"
+      ? record.cost_information
+      : {};
+    return [{
+      id: phoneNumber,
+      phoneNumber,
+      country: country.name,
+      countryCode: code,
+      locality,
+      region,
+      city: locality || region,
+      dialingCode: country.dialingCode,
+      flag: countryFlag(code),
+      numberType: "VIP_PRIVATE",
+      monthlyCost: String(costInformation.monthly_cost ?? ""),
+      upfrontCost: String(costInformation.upfront_cost ?? "")
+    }];
+  });
+}
+
+async function orderPhoneNumber({ phoneNumber, connectionId, messagingProfileId }) {
+  const normalizedPhoneNumber = normalizePhoneNumber(phoneNumber);
+  const sipConnectionId = String(connectionId || "").trim();
+  const profileId = String(messagingProfileId || "").trim();
+  if (!sipConnectionId || !profileId) {
+    throw new TelnyxApiError(503, "Telnyx number ordering is not configured.");
+  }
+  const response = await telnyxRequest("/number_orders", {
+    method: "POST",
+    body: {
+      phone_numbers: [{ phone_number: normalizedPhoneNumber }],
+      connection_id: sipConnectionId,
+      messaging_profile_id: profileId
+    }
+  });
+  if (!response || !response.data) {
+    throw new TelnyxApiError(502, "Telnyx did not return the number order.");
+  }
+  return response.data;
+}
+
 async function purchasePhoneNumber(phoneNumber) {
   const connectionId = process.env.TELNYX_CONNECTION_ID;
   const messagingProfileId = process.env.TELNYX_MESSAGING_PROFILE_ID;
@@ -320,6 +405,7 @@ async function purchasePhoneNumber(phoneNumber) {
 
 module.exports = {
   COUNTRY_DETAILS,
+  VIP_SEARCH_COUNTRIES,
   TelnyxApiError,
   createCredentialConnection,
   deleteCredentialConnection,
@@ -327,7 +413,9 @@ module.exports = {
   inventoryRecord,
   isSipProvisioningConfigured,
   listPurchasedNumbers,
+  orderPhoneNumber,
   parseInboundSms,
+  searchAvailablePhoneNumbers,
   purchasePhoneNumber,
   sendSms,
   telnyxRequest,

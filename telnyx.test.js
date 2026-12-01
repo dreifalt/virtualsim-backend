@@ -6,10 +6,96 @@ const {
   createCredentialConnection,
   deleteCredentialConnection,
   isSipProvisioningConfigured,
+  orderPhoneNumber,
+  searchAvailablePhoneNumbers,
   sendSms,
   telnyxRequest,
   updatePhoneNumberConnection
 } = require("./telnyx");
+
+test("Telnyx VIP search requests a country-specific voice/SMS list and maps real candidates", async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  process.env.TELNYX_API_KEY = "test-api-key";
+  let requestUrl;
+  global.fetch = async (url) => {
+    requestUrl = new URL(String(url));
+    return new Response(JSON.stringify({
+      data: [{
+        phone_number: "+442079460123",
+        locality: "London",
+        region: "Greater London",
+        cost_information: { monthly_cost: "0.75", upfront_cost: "0.50" }
+      }]
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  try {
+    const numbers = await searchAvailablePhoneNumbers("GB", {
+      locality: "London",
+      administrativeArea: "Greater London"
+    });
+    assert.equal(requestUrl.pathname, "/v2/available_phone_numbers");
+    assert.equal(requestUrl.searchParams.get("filter[country_code]"), "GB");
+    assert.equal(requestUrl.searchParams.get("filter[limit]"), "15");
+    assert.equal(requestUrl.searchParams.get("filter[phone_number_type]"), "local");
+    assert.equal(requestUrl.searchParams.get("filter[locality]"), "London");
+    assert.equal(requestUrl.searchParams.get("filter[administrative_area]"), "Greater London");
+    assert.deepEqual(requestUrl.searchParams.getAll("filter[features][]"), ["voice", "sms"]);
+    assert.deepEqual(numbers, [{
+      id: "+442079460123",
+      phoneNumber: "+442079460123",
+      country: "United Kingdom",
+      countryCode: "GB",
+      locality: "London",
+      region: "Greater London",
+      city: "London",
+      dialingCode: "+44",
+      flag: "🇬🇧",
+      numberType: "VIP_PRIVATE",
+      monthlyCost: "0.75",
+      upfrontCost: "0.50"
+    }]);
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
+
+test("Telnyx VIP orders use the exact selected number and the user's SIP connection", async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  process.env.TELNYX_API_KEY = "test-api-key";
+  let requestBody;
+  global.fetch = async (url, options) => {
+    assert.equal(String(url), "https://api.telnyx.com/v2/number_orders");
+    requestBody = JSON.parse(options.body);
+    return new Response(JSON.stringify({
+      data: {
+        phone_numbers: [{ id: "ordered-number-id", phone_number: "+442079460123" }]
+      }
+    }), { status: 201, headers: { "content-type": "application/json" } });
+  };
+
+  try {
+    const order = await orderPhoneNumber({
+      phoneNumber: "+442079460123",
+      connectionId: "user-sip-connection",
+      messagingProfileId: "messaging-profile"
+    });
+    assert.equal(order.phone_numbers[0].phone_number, "+442079460123");
+    assert.deepEqual(requestBody, {
+      phone_numbers: [{ phone_number: "+442079460123" }],
+      connection_id: "user-sip-connection",
+      messaging_profile_id: "messaging-profile"
+    });
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
 
 test("Telnyx API calls use the v2 endpoint, bearer auth, and retry transient failures", async () => {
   const originalFetch = global.fetch;

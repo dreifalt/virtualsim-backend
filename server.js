@@ -29,13 +29,33 @@ const {
   inventoryRecord,
   isSipProvisioningConfigured,
   listPurchasedNumbers,
+  orderPhoneNumber,
   parseInboundSms,
+  searchAvailablePhoneNumbers,
   sendSms,
-  telnyxRequest,
   updatePhoneNumberConnection
 } = require("./telnyx");
 const { Resend } = require("resend");
 const nodemailer = require("nodemailer");
+const SAFE_COUNTRIES = Object.freeze(["US", "CA", "PR"]);
+const SAFE_CITY_SEARCHES = Object.freeze([
+  { key: "NEW_YORK", countryCode: "US", city: "New York", locality: "New York", administrativeArea: "NY" },
+  { key: "LOS_ANGELES", countryCode: "US", city: "Los Angeles", locality: "Los Angeles", administrativeArea: "CA" },
+  { key: "MIAMI", countryCode: "US", city: "Miami", locality: "Miami", administrativeArea: "FL" },
+  { key: "TEXAS", countryCode: "US", city: "Texas", administrativeArea: "TX" },
+  { key: "HOUSTON", countryCode: "US", city: "Houston", locality: "Houston", administrativeArea: "TX" },
+  { key: "CHICAGO", countryCode: "US", city: "Chicago", locality: "Chicago", administrativeArea: "IL" },
+  { key: "SEATTLE", countryCode: "US", city: "Seattle", locality: "Seattle", administrativeArea: "WA" },
+  { key: "TORONTO", countryCode: "CA", city: "Toronto", locality: "Toronto", administrativeArea: "ON" },
+  { key: "VANCOUVER", countryCode: "CA", city: "Vancouver", locality: "Vancouver", administrativeArea: "BC" },
+  { key: "MONTREAL", countryCode: "CA", city: "Montreal", locality: "Montreal", administrativeArea: "QC" },
+  { key: "PUERTO_RICO", countryCode: "PR", city: "San Juan", locality: "San Juan", administrativeArea: "PR" }
+]);
+const BLOCKED_CALL_PREFIXES = Object.freeze([
+  "+1900", "+1976", "+900", "+979", "+870", "+871", "+872", "+873",
+  "+874", "+878", "+881", "+882", "+883"
+]);
+const MONTHLY_CALL_LIMIT_SECONDS = 1500;
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 const smtpTransporter = process.env.SMTP_USER && process.env.SMTP_PASS
   ? nodemailer.createTransport({
@@ -182,6 +202,9 @@ CREATE TABLE IF NOT EXISTS phone_numbers (
   telnyx_phone_number_id text,
   telnyx_connection_id text,
   vip_expires_at timestamptz,
+  monthly_call_limit_seconds integer NOT NULL DEFAULT 1500 CHECK (monthly_call_limit_seconds >= 0),
+  remaining_call_seconds integer NOT NULL DEFAULT 1500 CHECK (remaining_call_seconds >= 0),
+  call_period_started_at timestamptz NOT NULL DEFAULT now(),
   is_vip boolean NOT NULL DEFAULT false,
   tier text,
   product_id text,
@@ -198,6 +221,9 @@ CREATE TABLE IF NOT EXISTS phone_auth_challenges (
 ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS telnyx_phone_number_id text;
 ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS telnyx_connection_id text;
 ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS vip_expires_at timestamptz;
+ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS monthly_call_limit_seconds integer NOT NULL DEFAULT 1500;
+ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS remaining_call_seconds integer NOT NULL DEFAULT 1500;
+ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS call_period_started_at timestamptz NOT NULL DEFAULT now();
 ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS is_vip boolean NOT NULL DEFAULT false;
 ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS tier text;
 ALTER TABLE phone_numbers ADD COLUMN IF NOT EXISTS product_id text;
@@ -277,6 +303,9 @@ CREATE TABLE IF NOT EXISTS vip_purchases (
   product_id text NOT NULL,
   number_id text UNIQUE REFERENCES phone_numbers(id) ON DELETE CASCADE,
   requested_number_id text REFERENCES phone_numbers(id) ON DELETE SET NULL,
+  requested_phone_number text,
+  requested_country_code text,
+  requested_city_key text,
   status text NOT NULL DEFAULT 'active',
   created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -284,6 +313,41 @@ ALTER TABLE vip_purchases ALTER COLUMN number_id DROP NOT NULL;
 ALTER TABLE vip_purchases ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
 ALTER TABLE vip_purchases ADD COLUMN IF NOT EXISTS requested_number_id text
   REFERENCES phone_numbers(id) ON DELETE SET NULL;
+ALTER TABLE vip_purchases ADD COLUMN IF NOT EXISTS requested_phone_number text;
+ALTER TABLE vip_purchases ADD COLUMN IF NOT EXISTS requested_country_code text;
+ALTER TABLE vip_purchases ADD COLUMN IF NOT EXISTS requested_city_key text;
+CREATE TABLE IF NOT EXISTS vip_entitlements (
+  user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  number_id text REFERENCES phone_numbers(id) ON DELETE SET NULL,
+  monthly_talktime_seconds integer NOT NULL DEFAULT 1500 CHECK (monthly_talktime_seconds >= 0),
+  talktime_remaining_seconds integer NOT NULL DEFAULT 1500 CHECK (talktime_remaining_seconds >= 0),
+  unlimited_otps boolean NOT NULL DEFAULT true,
+  period_started_at timestamptz NOT NULL DEFAULT now(),
+  period_ends_at timestamptz NOT NULL
+);
+ALTER TABLE vip_entitlements ALTER COLUMN monthly_talktime_seconds SET DEFAULT 1500;
+ALTER TABLE vip_entitlements ALTER COLUMN talktime_remaining_seconds SET DEFAULT 1500;
+CREATE TABLE IF NOT EXISTS vip_purchase_audit_logs (
+  id text PRIMARY KEY,
+  purchase_token_hash text NOT NULL UNIQUE REFERENCES vip_purchases(purchase_token_hash) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email text,
+  ip_address text NOT NULL,
+  purchased_number text,
+  google_play_order_id text,
+  purchased_at timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vip_call_sessions (
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  number_id text NOT NULL REFERENCES phone_numbers(id) ON DELETE CASCADE,
+  destination text NOT NULL,
+  reserved_seconds integer NOT NULL CHECK (reserved_seconds > 0),
+  used_seconds integer NOT NULL DEFAULT 0 CHECK (used_seconds >= 0),
+  status text NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved', 'completed')),
+  started_at timestamptz NOT NULL DEFAULT now(),
+  completed_at timestamptz
+);
 DO $$
 BEGIN
   IF NOT EXISTS (
@@ -550,35 +614,94 @@ function vipNumberResponse(row) {
   };
 }
 
-async function orderTelnyxVipNumber() {
-  const connectionId = String(process.env.TELNYX_CONNECTION_ID || "").trim();
+function isDollarOneNumber(number) {
+  const monthlyCost = parseFloat(number.monthlyCost || "99");
+  const upfrontCost = parseFloat(number.upfrontCost || "99");
+  return monthlyCost <= 1.00 && upfrontCost <= 1.00;
+}
+
+function safeCitySearches(countryCode, cityKey = "ALL") {
+  const country = String(countryCode || "").trim().toUpperCase();
+  const key = String(cityKey || "ALL").trim().toUpperCase();
+  if (!SAFE_COUNTRIES.includes(country)) {
+    throw new TelnyxApiError(400, "VIP numbers are available only in the supported service countries.");
+  }
+  if (key === "ALL") return SAFE_CITY_SEARCHES.filter((search) => search.countryCode === country);
+  const search = SAFE_CITY_SEARCHES.find((entry) => entry.key === key);
+  if (!search || search.countryCode !== country) {
+    throw new TelnyxApiError(400, "The selected city is not available in that country.");
+  }
+  return [search];
+}
+
+async function orderTelnyxVipNumber({
+  phoneNumber = null,
+  countryCode = null,
+  cityKey = "ALL",
+  connectionId
+}) {
+  const sipConnectionId = String(connectionId || "").trim();
   const messagingProfileId = String(process.env.TELNYX_MESSAGING_PROFILE_ID || "").trim();
-  if (!connectionId || !messagingProfileId) {
+  if (!sipConnectionId || !messagingProfileId) {
     throw new TelnyxApiError(503, "Telnyx number ordering is not configured.");
   }
 
-  const query = new URLSearchParams();
-  query.set("filter[country_code]", "US");
-  query.append("filter[features][]", "sms");
-  query.append("filter[features][]", "voice");
-  query.set("filter[limit]", "1");
-  const available = await telnyxRequest(`/available_phone_numbers?${query}`);
-  const candidate = available && Array.isArray(available.data) && available.data[0];
-  if (!candidate || !candidate.phone_number) {
-    throw new TelnyxApiError(404, "Telnyx has no available US number with SMS and voice.");
+  let candidate = null;
+  if (phoneNumber) {
+    const code = String(countryCode || "").trim().toUpperCase();
+    const citySearches = safeCitySearches(code, cityKey);
+    const normalizedPhoneNumber = normalizePhoneNumber(phoneNumber);
+    for (const search of citySearches) {
+      const available = await searchAvailablePhoneNumbers(code, {
+        locality: search.locality,
+        administrativeArea: search.administrativeArea
+      });
+      candidate = available.find((number) =>
+        number.phoneNumber === normalizedPhoneNumber && isDollarOneNumber(number)
+      ) || null;
+      if (candidate) {
+        candidate.cityKey = search.key;
+        candidate.city = candidate.city || search.city;
+        candidate.region = candidate.region || search.administrativeArea;
+        break;
+      }
+    }
+    if (!candidate) {
+      throw new TelnyxApiError(409, "The selected Telnyx number is no longer available.");
+    }
+  } else {
+    for (const country of SAFE_COUNTRIES) {
+      for (const search of safeCitySearches(country, cityKey)) {
+        const available = await searchAvailablePhoneNumbers(country, {
+          locality: search.locality,
+          administrativeArea: search.administrativeArea
+        });
+        const affordable = available.find(isDollarOneNumber);
+        if (affordable) {
+          candidate = {
+            ...affordable,
+            cityKey: search.key,
+            city: affordable.city || search.city,
+            region: affordable.region || search.administrativeArea
+          };
+          break;
+        }
+      }
+      if (candidate) break;
+    }
+    if (!candidate) {
+      throw new TelnyxApiError(404, "Telnyx has no available VIP numbers.");
+    }
   }
 
-  const order = await telnyxRequest("/number_orders", {
-    method: "POST",
-    body: {
-      phone_numbers: [{ phone_number: candidate.phone_number }],
-      connection_id: connectionId,
-      messaging_profile_id: messagingProfileId
-    }
+  const order = await orderPhoneNumber({
+    phoneNumber: candidate.phoneNumber,
+    connectionId: sipConnectionId,
+    messagingProfileId
   });
-  const orderNumbers = order && order.data && order.data.phone_numbers;
+  const orderNumbers = order && order.phone_numbers;
   const orderedNumber = Array.isArray(orderNumbers)
-    ? orderNumbers.find((number) => number.phone_number === candidate.phone_number) || orderNumbers[0]
+    ? orderNumbers.find((number) => number.phone_number === candidate.phoneNumber) || orderNumbers[0]
     : null;
   const telnyxPhoneNumberId = orderedNumber && (orderedNumber.id || orderedNumber.phone_number_id);
   if (!orderedNumber || !orderedNumber.phone_number || !telnyxPhoneNumberId) {
@@ -586,16 +709,21 @@ async function orderTelnyxVipNumber() {
   }
 
   return {
+    ...candidate,
     phoneNumber: normalizePhoneNumber(orderedNumber.phone_number),
-    telnyxPhoneNumberId: String(telnyxPhoneNumberId),
-    country: "United States",
-    city: String(candidate.locality || candidate.city || "").slice(0, 80),
-    dialingCode: "+1",
-    flag: "🇺🇸"
+    telnyxPhoneNumberId: String(telnyxPhoneNumberId)
   };
 }
 
-async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumberId = null }) {
+async function fulfillVipPurchase({
+  tokenHash,
+  userId,
+  productId,
+  requestedNumberId = null,
+  requestedPhoneNumber = null,
+  requestedCountryCode = null,
+  requestedCityKey = "ALL"
+}) {
   const client = await pool.connect();
   let transactionStarted = false;
   let attachedNumberId = null;
@@ -604,7 +732,8 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
     await client.query("BEGIN");
     transactionStarted = true;
     const purchase = await client.query(
-      `SELECT user_id, product_id, number_id, requested_number_id, status
+      `SELECT user_id, product_id, number_id, requested_number_id,
+              requested_phone_number, requested_country_code, requested_city_key, status
        FROM vip_purchases WHERE purchase_token_hash = $1 FOR UPDATE`,
       [tokenHash]
     );
@@ -613,6 +742,9 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
       throw new TelnyxApiError(409, "This Play purchase has already been applied to another account.");
     }
     const preferredNumberId = requestedNumberId || purchase.rows[0].requested_number_id || null;
+    const preferredPhoneNumber = requestedPhoneNumber || purchase.rows[0].requested_phone_number || null;
+    const preferredCountryCode = requestedCountryCode || purchase.rows[0].requested_country_code || null;
+    const preferredCityKey = requestedCityKey || purchase.rows[0].requested_city_key || "ALL";
 
     if (purchase.rows[0].status === "active" && purchase.rows[0].number_id) {
       const active = await client.query(
@@ -634,18 +766,32 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
       }
     }
 
-    const available = await client.query(
-      `SELECT id, phone_number, country, city, dialing_code, flag, telnyx_phone_number_id
-       FROM phone_numbers
-       WHERE user_id IS NULL AND active AND number_type IN ('FREE_POOL', 'VIP_PRIVATE')
-         AND telnyx_phone_number_id IS NOT NULL
-         AND (vip_expires_at IS NULL OR vip_expires_at > now())
-       ORDER BY CASE WHEN id = $1 THEN 0 ELSE 1 END, created_at
-       LIMIT 1 FOR UPDATE SKIP LOCKED`,
-      [preferredNumberId]
-    );
+    if (preferredNumberId) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return { status: "pending_provision" };
+    }
+
+    const available = preferredNumberId
+      ? await client.query(
+          `SELECT id, phone_number, country, city, dialing_code, flag, telnyx_phone_number_id
+           FROM phone_numbers
+           WHERE id = $1 AND user_id IS NULL AND active
+             AND number_type IN ('FREE_POOL', 'VIP_PRIVATE')
+             AND telnyx_phone_number_id IS NOT NULL
+             AND (vip_expires_at IS NULL OR vip_expires_at > now())
+           LIMIT 1 FOR UPDATE SKIP LOCKED`,
+          [preferredNumberId]
+        )
+      : { rows: [] };
     let number = available.rows[0] || null;
-    const shouldProvision = process.env.AUTO_PROVISION_TELNYX === "true";
+    if (preferredNumberId && !number) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return { status: "pending_provision" };
+    }
+    const shouldProvision = Boolean(preferredPhoneNumber) ||
+      process.env.AUTO_PROVISION_TELNYX === "true";
     if (!number && !shouldProvision) {
       await client.query("COMMIT");
       transactionStarted = false;
@@ -654,16 +800,22 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
 
     const sipAccount = await ensureTelnyxSipAccount(userId);
     if (!number) {
-      newlyOrderedNumber = await orderTelnyxVipNumber();
+      newlyOrderedNumber = await orderTelnyxVipNumber({
+        phoneNumber: preferredPhoneNumber,
+        countryCode: preferredCountryCode,
+        cityKey: preferredCityKey,
+        connectionId: sipAccount.connectionId
+      });
       attachedNumberId = newlyOrderedNumber.telnyxPhoneNumberId;
       await updatePhoneNumberConnection(attachedNumberId, sipAccount.connectionId);
       const inserted = await client.query(
         `INSERT INTO phone_numbers
          (id, user_id, phone_number, country, city, dialing_code, flag, number_type,
           telnyx_phone_number_id, telnyx_connection_id, vip_expires_at,
+          monthly_call_limit_seconds, remaining_call_seconds, call_period_started_at,
           is_vip, tier, product_id, active)
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'VIP_PRIVATE', $8, $9,
-                 now() + interval '30 days', true, 'vip', $10, true)
+                 now() + interval '30 days', $10, $11, now(), true, 'vip', $12, true)
          ON CONFLICT (phone_number) DO UPDATE SET
            user_id = EXCLUDED.user_id,
            country = EXCLUDED.country,
@@ -674,6 +826,9 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
            telnyx_phone_number_id = EXCLUDED.telnyx_phone_number_id,
            telnyx_connection_id = EXCLUDED.telnyx_connection_id,
            vip_expires_at = EXCLUDED.vip_expires_at,
+           monthly_call_limit_seconds = EXCLUDED.monthly_call_limit_seconds,
+           remaining_call_seconds = EXCLUDED.remaining_call_seconds,
+           call_period_started_at = EXCLUDED.call_period_started_at,
            is_vip = true,
            tier = 'vip',
            product_id = EXCLUDED.product_id,
@@ -690,6 +845,8 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
           newlyOrderedNumber.flag,
           newlyOrderedNumber.telnyxPhoneNumberId,
           sipAccount.connectionId,
+          MONTHLY_CALL_LIMIT_SECONDS,
+          MONTHLY_CALL_LIMIT_SECONDS,
           VIP_PRODUCT_ID
         ]
       );
@@ -702,11 +859,14 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
         `UPDATE phone_numbers
          SET user_id = $1, telnyx_connection_id = $2,
              vip_expires_at = now() + interval '30 days',
+             monthly_call_limit_seconds = $5,
+             remaining_call_seconds = $5,
+             call_period_started_at = now(),
              number_type = 'VIP_PRIVATE', is_vip = true, tier = 'vip', product_id = $4
          WHERE id = $3 AND user_id IS NULL AND active
            AND number_type IN ('FREE_POOL', 'VIP_PRIVATE')
          RETURNING id, phone_number, country, city, dialing_code, flag, vip_expires_at`,
-        [userId, sipAccount.connectionId, number.id, VIP_PRODUCT_ID]
+        [userId, sipAccount.connectionId, number.id, VIP_PRODUCT_ID, MONTHLY_CALL_LIMIT_SECONDS]
       );
       if (assigned.rowCount === 0) throw new Error("The VIP number could not be assigned.");
       number = assigned.rows[0];
@@ -717,6 +877,26 @@ async function fulfillVipPurchase({ tokenHash, userId, productId, requestedNumbe
        SET number_id = $1, status = 'active'
        WHERE purchase_token_hash = $2`,
       [number.id, tokenHash]
+    );
+    await client.query(
+      `INSERT INTO vip_entitlements
+       (user_id, number_id, monthly_talktime_seconds, talktime_remaining_seconds,
+        unlimited_otps, period_started_at, period_ends_at)
+       VALUES ($1, $2, $3, $3, true, now(), now() + interval '30 days')
+       ON CONFLICT (user_id) DO UPDATE
+       SET number_id = EXCLUDED.number_id,
+           monthly_talktime_seconds = EXCLUDED.monthly_talktime_seconds,
+           talktime_remaining_seconds = EXCLUDED.talktime_remaining_seconds,
+           unlimited_otps = true,
+           period_started_at = EXCLUDED.period_started_at,
+           period_ends_at = EXCLUDED.period_ends_at`,
+      [userId, number.id, MONTHLY_CALL_LIMIT_SECONDS]
+    );
+    await client.query(
+      `UPDATE vip_purchase_audit_logs
+       SET purchased_number = $1
+       WHERE purchase_token_hash = $2 AND user_id = $3`,
+      [number.phone_number, tokenHash, userId]
     );
     await client.query("COMMIT");
     transactionStarted = false;
@@ -1341,6 +1521,69 @@ app.get("/api/vip/numbers", authenticate, getVipNumbersHandler);
 app.get("/api/vip/available", authenticate, getVipNumbersHandler);
 app.get("/api/numbers/vip", authenticate, getVipNumbersHandler);
 
+app.get("/api/numbers/available", authenticate, async (req, res, next) => {
+  const countryCode = String(req.query.country_code || "ALL").trim().toUpperCase();
+  const cityKey = String(req.query.city || "ALL").trim().toUpperCase();
+  if (countryCode !== "ALL" && !SAFE_COUNTRIES.includes(countryCode)) {
+    return res.status(400).json({ error: "VIP numbers are available only in the United States, Canada, and Puerto Rico." });
+  }
+  const selectedCity = cityKey === "ALL"
+    ? null
+    : SAFE_CITY_SEARCHES.find((search) => search.key === cityKey);
+  if (cityKey !== "ALL" && !selectedCity) {
+    return res.status(400).json({ error: "The selected city is not supported." });
+  }
+  if (selectedCity && countryCode !== "ALL" && selectedCity.countryCode !== countryCode) {
+    return res.status(400).json({ error: "The selected city is not available in that country." });
+  }
+  try {
+    const searches = selectedCity
+      ? [selectedCity]
+      : SAFE_CITY_SEARCHES.filter((search) =>
+          countryCode === "ALL" || search.countryCode === countryCode
+        );
+    const cityResults = await Promise.all(searches.map(async (search) => ({
+      search,
+      numbers: await searchAvailablePhoneNumbers(search.countryCode, {
+        limit: 15,
+        locality: search.locality,
+        administrativeArea: search.administrativeArea
+      })
+    })));
+    const uniqueNumbers = new Map();
+    for (const { search, numbers } of cityResults) {
+      for (const number of numbers) {
+        if (!isDollarOneNumber(number)) continue;
+        if (uniqueNumbers.has(number.phoneNumber)) continue;
+        uniqueNumbers.set(number.phoneNumber, {
+          id: number.phoneNumber,
+          phoneNumber: number.phoneNumber,
+          phone_number: number.phoneNumber,
+          country: number.country,
+          country_name: number.country,
+          countryCode: number.countryCode,
+          country_code: number.countryCode,
+          cityKey: search.key,
+          city: number.city || search.city,
+          locality: number.locality,
+          region: number.region || search.administrativeArea,
+          state: number.region || search.administrativeArea,
+          dialingCode: number.dialingCode,
+          flag: number.flag,
+          number: number.phoneNumber,
+          is_vip: true,
+          tier: "vip",
+          productId: VIP_PRODUCT_ID
+        });
+      }
+    }
+    res.set("Cache-Control", "no-store");
+    return res.json({ numbers: [...uniqueNumbers.values()] });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 app.post(["/api/numbers/claim-free", "/api/numbers/claim"], authenticate, (_req, res) => {
   return res.status(410).json({
     error: "Free SIM claiming is disabled. Choose a VIP SIM and purchase it through Google Play."
@@ -1387,6 +1630,132 @@ app.get("/api/messages", authenticate, async (req, res, next) => {
     return res.json({ messages });
   } catch (error) {
     return next(error);
+  }
+});
+
+app.post("/api/voip/call-authorize", authenticate, async (req, res, next) => {
+  let destination;
+  try {
+    destination = normalizePhoneNumber(req.body.destination);
+  } catch (error) {
+    return res.status(400).json({ error: error.message });
+  }
+  if (BLOCKED_CALL_PREFIXES.some((prefix) => destination.startsWith(prefix))) {
+    return res.status(403).json({ error: "Calls to premium or high-risk number prefixes are blocked." });
+  }
+
+  const client = await pool.connect();
+  let transactionStarted = false;
+  try {
+    await client.query("BEGIN");
+    transactionStarted = true;
+    const activeNumber = await client.query(
+      `SELECT id, remaining_call_seconds
+       FROM phone_numbers
+       WHERE user_id = $1 AND active AND number_type = 'VIP_PRIVATE'
+         AND (vip_expires_at IS NULL OR vip_expires_at > now())
+       ORDER BY created_at, id
+       LIMIT 1 FOR UPDATE`,
+      [req.user.id]
+    );
+    if (activeNumber.rowCount === 0) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return res.status(403).json({ error: "An active VIP SIM is required to place calls." });
+    }
+    const availableSeconds = Number(activeNumber.rows[0].remaining_call_seconds);
+    if (!Number.isInteger(availableSeconds) || availableSeconds <= 0) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return res.status(429).json({ error: "This VIP SIM has used its 25-minute monthly calling allowance." });
+    }
+
+    const sessionId = crypto.randomUUID();
+    const reservedSeconds = Math.min(availableSeconds, MONTHLY_CALL_LIMIT_SECONDS);
+    await client.query(
+      `UPDATE phone_numbers
+       SET remaining_call_seconds = remaining_call_seconds - $1
+       WHERE id = $2 AND user_id = $3`,
+      [reservedSeconds, activeNumber.rows[0].id, req.user.id]
+    );
+    await client.query(
+      `INSERT INTO vip_call_sessions
+       (id, user_id, number_id, destination, reserved_seconds, status)
+       VALUES ($1, $2, $3, $4, $5, 'reserved')`,
+      [sessionId, req.user.id, activeNumber.rows[0].id, destination, reservedSeconds]
+    );
+    await client.query("COMMIT");
+    transactionStarted = false;
+    return res.json({ sessionId, maxSeconds: reservedSeconds });
+  } catch (error) {
+    if (transactionStarted) await client.query("ROLLBACK");
+    return next(error);
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/voip/call-complete", authenticate, async (req, res, next) => {
+  const sessionId = String(req.body.sessionId || "").trim();
+  if (!/^[0-9a-f-]{36}$/i.test(sessionId)) {
+    return res.status(400).json({ error: "A valid call session ID is required." });
+  }
+  const client = await pool.connect();
+  let transactionStarted = false;
+  try {
+    await client.query("BEGIN");
+    transactionStarted = true;
+    const callSession = await client.query(
+      `SELECT number_id, reserved_seconds, used_seconds, status, started_at
+       FROM vip_call_sessions
+       WHERE id = $1 AND user_id = $2
+       FOR UPDATE`,
+      [sessionId, req.user.id]
+    );
+    if (callSession.rowCount === 0) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+      return res.status(404).json({ error: "Call session not found." });
+    }
+    const session = callSession.rows[0];
+    if (session.status === "completed") {
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return res.json({ completed: true, usedSeconds: session.used_seconds });
+    }
+    const elapsedSeconds = Math.max(
+      0,
+      Math.min(
+        Number(session.reserved_seconds),
+        Math.floor((Date.now() - new Date(session.started_at).getTime()) / 1000)
+      )
+    );
+    const refundedSeconds = Number(session.reserved_seconds) - elapsedSeconds;
+    await client.query(
+      `UPDATE vip_call_sessions
+       SET status = 'completed', used_seconds = $1, completed_at = now()
+       WHERE id = $2`,
+      [elapsedSeconds, sessionId]
+    );
+    if (refundedSeconds > 0) {
+      await client.query(
+        `UPDATE phone_numbers
+         SET remaining_call_seconds = LEAST(monthly_call_limit_seconds,
+                                            remaining_call_seconds + $1)
+         WHERE id = $2 AND user_id = $3 AND active
+           AND number_type = 'VIP_PRIVATE'
+           AND (vip_expires_at IS NULL OR vip_expires_at > now())`,
+        [refundedSeconds, session.number_id, req.user.id]
+      );
+    }
+    await client.query("COMMIT");
+    transactionStarted = false;
+    return res.json({ completed: true, usedSeconds: elapsedSeconds });
+  } catch (error) {
+    if (transactionStarted) await client.query("ROLLBACK");
+    return next(error);
+  } finally {
+    client.release();
   }
 });
 
@@ -1731,8 +2100,30 @@ app.post("/api/store/verify-vip", authenticate, async (req, res, next) => {
   const purchaseToken = String(req.body.purchaseToken || "");
   const productId = String(req.body.productId || "");
   const requestedNumberId = String(req.body.numberId || "").trim() || null;
+  const requestedPhoneNumber = String(req.body.phoneNumber || "").trim() || null;
+  const requestedCountryCode = String(req.body.countryCode || "").trim().toUpperCase() || null;
+  const requestedCityKey = String(req.body.cityKey || "ALL").trim().toUpperCase();
   if (!purchaseToken || productId !== VIP_PRODUCT_ID) {
     return res.status(400).json({ error: "Invalid VIP purchase." });
+  }
+  if (requestedNumberId) {
+    return res.status(400).json({ error: "Choose a live US, Canadian, or Puerto Rico number from the VIP catalog." });
+  }
+  if (requestedPhoneNumber) {
+    if (!requestedCountryCode || !SAFE_COUNTRIES.includes(requestedCountryCode)) {
+      return res.status(400).json({ error: "Select a supported US, Canadian, or Puerto Rico VIP number." });
+    }
+    try {
+      normalizePhoneNumber(requestedPhoneNumber);
+      safeCitySearches(requestedCountryCode, requestedCityKey);
+    } catch (error) {
+      if (error instanceof TelnyxApiError || error instanceof TypeError) {
+        return res.status(400).json({ error: error.message });
+      }
+      throw error;
+    }
+  } else if (requestedCountryCode) {
+    return res.status(400).json({ error: "A phone number is required for the selected country." });
   }
   let credentials;
   try {
@@ -1762,14 +2153,26 @@ app.post("/api/store/verify-vip", authenticate, async (req, res, next) => {
     const tokenHash = crypto.createHash("sha256").update(purchaseToken).digest("hex");
     const saved = await pool.query(
       `INSERT INTO vip_purchases
-       (purchase_token_hash, user_id, product_id, requested_number_id, status)
-       VALUES ($1, $2, $3, $4, 'pending_provision')
+       (purchase_token_hash, user_id, product_id, requested_number_id,
+        requested_phone_number, requested_country_code, requested_city_key, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending_provision')
        ON CONFLICT (purchase_token_hash) DO UPDATE
-       SET requested_number_id = COALESCE(EXCLUDED.requested_number_id, vip_purchases.requested_number_id)
+       SET requested_number_id = COALESCE(EXCLUDED.requested_number_id, vip_purchases.requested_number_id),
+           requested_phone_number = COALESCE(EXCLUDED.requested_phone_number, vip_purchases.requested_phone_number),
+           requested_country_code = COALESCE(EXCLUDED.requested_country_code, vip_purchases.requested_country_code),
+           requested_city_key = COALESCE(EXCLUDED.requested_city_key, vip_purchases.requested_city_key)
        WHERE vip_purchases.user_id = EXCLUDED.user_id
          AND vip_purchases.product_id = EXCLUDED.product_id
          AND vip_purchases.status = 'pending_provision'`,
-      [tokenHash, req.user.id, productId, requestedNumberId]
+      [
+        tokenHash,
+        req.user.id,
+        productId,
+        requestedNumberId,
+        requestedPhoneNumber,
+        requestedCountryCode,
+        requestedCityKey
+      ]
     );
     if (saved.rowCount === 0) {
       const existing = await pool.query(
@@ -1784,12 +2187,36 @@ app.post("/api/store/verify-vip", authenticate, async (req, res, next) => {
       }
     }
 
+    const purchaseTimeMillis = Number(purchase.data.purchaseTimeMillis);
+    const purchasedAt = Number.isFinite(purchaseTimeMillis) && purchaseTimeMillis > 0
+      ? new Date(purchaseTimeMillis)
+      : new Date();
+    await pool.query(
+      `INSERT INTO vip_purchase_audit_logs
+       (id, purchase_token_hash, user_id, email, ip_address, purchased_number,
+        google_play_order_id, purchased_at)
+       VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)
+       ON CONFLICT (purchase_token_hash) DO NOTHING`,
+      [
+        crypto.randomUUID(),
+        tokenHash,
+        req.user.id,
+        req.user.email,
+        req.ip,
+        purchase.data.orderId ? String(purchase.data.orderId) : null,
+        purchasedAt
+      ]
+    );
+
     try {
       const result = await fulfillVipPurchase({
         tokenHash,
         userId: req.user.id,
         productId,
-        requestedNumberId
+        requestedNumberId,
+        requestedPhoneNumber,
+        requestedCountryCode,
+        requestedCityKey
       });
       if (result.status === "pending_provision") {
         return res.status(202).json({
@@ -1914,7 +2341,8 @@ app.use(errorHandler);
 
 async function retryPendingVipPurchases() {
   const pending = await pool.query(
-    `SELECT purchase_token_hash, user_id, product_id, requested_number_id
+    `SELECT purchase_token_hash, user_id, product_id, requested_number_id,
+            requested_phone_number, requested_country_code, requested_city_key
      FROM vip_purchases
      WHERE status = 'pending_provision'
      ORDER BY created_at
@@ -1926,7 +2354,10 @@ async function retryPendingVipPurchases() {
         tokenHash: purchase.purchase_token_hash,
         userId: purchase.user_id,
         productId: purchase.product_id,
-        requestedNumberId: purchase.requested_number_id
+        requestedNumberId: purchase.requested_number_id,
+        requestedPhoneNumber: purchase.requested_phone_number,
+        requestedCountryCode: purchase.requested_country_code,
+        requestedCityKey: purchase.requested_city_key
       });
     } catch (error) {
       console.error(
@@ -1950,6 +2381,25 @@ async function start() {
      SET is_vip = true, tier = 'vip', product_id = $1
      WHERE number_type = 'VIP_PRIVATE'`,
     [VIP_PRODUCT_ID]
+  );
+  await pool.query(
+    `INSERT INTO vip_entitlements
+     (user_id, number_id, monthly_talktime_seconds, talktime_remaining_seconds,
+      unlimited_otps, period_started_at, period_ends_at)
+     SELECT user_id, id, $1, $1, true, now(),
+            COALESCE(vip_expires_at, now() + interval '30 days')
+     FROM phone_numbers
+     WHERE user_id IS NOT NULL AND active AND number_type = 'VIP_PRIVATE'
+       AND (vip_expires_at IS NULL OR vip_expires_at > now())
+     ON CONFLICT (user_id) DO NOTHING`,
+    [MONTHLY_CALL_LIMIT_SECONDS]
+  );
+  await pool.query(
+    `UPDATE vip_entitlements
+     SET monthly_talktime_seconds = $1,
+         talktime_remaining_seconds = LEAST(talktime_remaining_seconds, $1)
+     WHERE monthly_talktime_seconds <> $1 OR talktime_remaining_seconds > $1`,
+    [MONTHLY_CALL_LIMIT_SECONDS]
   );
   await pool.query("DELETE FROM sms_messages WHERE created_at < now() - interval '24 hours'");
   await pool.query("DELETE FROM webhook_nonces WHERE received_at < now() - interval '24 hours'");
