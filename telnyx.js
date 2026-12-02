@@ -311,7 +311,9 @@ async function searchAvailablePhoneNumbers(countryCode, {
   limit = 15,
   locality,
   administrativeArea,
-  nationalDestinationCode
+  nationalDestinationCode,
+  phoneNumberType = "local",
+  features = ["voice", "sms"]
 } = {}) {
   const code = String(countryCode || "").trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(code)) throw new TypeError("Country code must be a two-letter ISO code.");
@@ -325,16 +327,15 @@ async function searchAvailablePhoneNumbers(countryCode, {
 
   const query = new URLSearchParams({
     "filter[country_code]": code,
-    "filter[limit]": String(limit),
-    "filter[phone_number_type]": "local"
+    "filter[limit]": String(limit)
   });
+  if (phoneNumberType) query.set("filter[phone_number_type]", phoneNumberType);
   if (locality) query.set("filter[locality]", locality);
   if (administrativeArea) query.set("filter[administrative_area]", administrativeArea);
   if (nationalDestinationCode) {
     query.set("filter[national_destination_code]", String(nationalDestinationCode));
   }
-  query.append("filter[features][]", "voice");
-  query.append("filter[features][]", "sms");
+  for (const feature of features) query.append("filter[features][]", feature);
   const response = await telnyxRequest(`/available_phone_numbers?${query}`, {
     retryOnRateLimit: false
   });

@@ -241,7 +241,7 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
       const numbers = (await response.json()).numbers;
       assert.equal(response.status, 200);
       assert.ok(numbers.length >= 20);
-      assert.equal(numbers.length, 21);
+      assert.equal(numbers.length, 26);
       assert.ok(numbers.every((number) => ["US", "CA"].includes(number.countryCode)));
       assert.ok(numbers.every((number) =>
         number.is_vip &&
@@ -258,11 +258,12 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
         request.url.searchParams.get("filter[country_code]")
       ), ["US", "CA"]);
       assert.ok(telnyxRequests.every((request) =>
-        request.url.searchParams.get("filter[phone_number_type]") === "local" &&
         request.url.searchParams.get("filter[limit]") ===
-          (request.url.searchParams.get("filter[country_code]") === "US" ? "15" : "10") &&
+          (request.url.searchParams.get("filter[country_code]") === "US" ? "20" : "10") &&
+        request.url.searchParams.get("filter[phone_number_type]") === null &&
         request.url.searchParams.get("filter[locality]") === null &&
         request.url.searchParams.get("filter[administrative_area]") === null &&
+        request.url.searchParams.getAll("filter[features][]").length === 0 &&
         request.options.headers.Authorization === "Bearer test-api-key"
       ));
 
@@ -279,6 +280,8 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
         "ON"
       );
       assert.equal(telnyxRequests.at(-1).url.searchParams.get("filter[limit]"), "15");
+      assert.equal(telnyxRequests.at(-1).url.searchParams.get("filter[phone_number_type]"), null);
+      assert.equal(telnyxRequests.at(-1).url.searchParams.getAll("filter[features][]").length, 0);
 
       const restrictedResponse = await originalFetch(`${baseUrl}/api/numbers/available?country_code=GB`, {
         headers: { authorization: `Bearer ${authToken}` }
@@ -311,8 +314,8 @@ test("live VIP catalog logs empty results and returns the Android response shape
       });
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), { numbers: [] });
-      assert.ok(loggedErrors.some((args) => String(args[0]).includes("returned 0 numbers for US 787")));
-      assert.ok(loggedErrors.some((args) => String(args[0]).includes("returned 0 numbers for US 939")));
+      assert.ok(loggedErrors.some((args) => String(args[0]).includes("returned 0 numbers for US NDC 787")));
+      assert.ok(loggedErrors.some((args) => String(args[0]).includes("US country-wide fallback")));
     });
   } finally {
     global.fetch = originalFetch;
@@ -401,8 +404,11 @@ test("live VIP catalog handles slow Telnyx responses with a structured fallback"
   const originalFetch = global.fetch;
   const originalApiKey = process.env.TELNYX_API_KEY;
   process.env.TELNYX_API_KEY = "test-api-key";
-  global.fetch = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+  global.fetch = async (url) => {
+    const requestUrl = new URL(String(url));
+    if (!requestUrl.searchParams.has("filter[administrative_area]")) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
     return new Response(JSON.stringify({ data: [] }), {
       status: 200,
       headers: { "content-type": "application/json" }
@@ -424,7 +430,80 @@ test("live VIP catalog handles slow Telnyx responses with a structured fallback"
   }
 });
 
-test("Puerto Rico uses the US 787 lookup and falls back to US 939", async () => {
+test("city searches fall back to a broad country query after Telnyx 10014", async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  const originalConsoleError = console.error;
+  const requests = [];
+  const loggedErrors = [];
+  let requestCount = 0;
+  process.env.TELNYX_API_KEY = "test-api-key";
+  console.error = (...args) => loggedErrors.push(args);
+  global.fetch = async (url, options) => {
+    const requestUrl = new URL(String(url));
+    requests.push({ requestUrl, options });
+    requestCount += 1;
+    if (requestUrl.searchParams.has("filter[administrative_area]") || requestCount > 2) {
+      return new Response(JSON.stringify({
+        errors: [{ code: "10014", detail: "No numbers found for the given filters." }]
+      }), { status: 422, headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({
+      data: [{
+        phone_number: "+12125550123",
+        locality: "New York",
+        region_information: [{ region_type: "administrative_area", region_name: "NY" }],
+        cost_information: null
+      }]
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    await withServer(async (baseUrl) => {
+      const response = await originalFetch(`${baseUrl}/api/numbers/available?city=NEW_YORK`, {
+        headers: { authorization: `Bearer ${authToken}` }
+      });
+      const numbers = (await response.json()).numbers;
+      assert.equal(response.status, 200);
+      assert.equal(numbers.length, 1);
+      assert.equal(numbers[0].phoneNumber, "+12125550123");
+      assert.equal(numbers[0].city, "New York");
+      assert.equal(requests.length, 2);
+      assert.equal(requests[0].requestUrl.searchParams.get("filter[country_code]"), "US");
+      assert.equal(requests[0].requestUrl.searchParams.get("filter[administrative_area]"), "NY");
+      assert.equal(requests[0].requestUrl.searchParams.get("filter[limit]"), "15");
+      assert.equal(requests[1].requestUrl.searchParams.get("filter[country_code]"), "US");
+      assert.equal(requests[1].requestUrl.searchParams.get("filter[administrative_area]"), null);
+      assert.equal(requests[1].requestUrl.searchParams.get("filter[limit]"), "20");
+      assert.ok(requests.every(({ requestUrl, options }) =>
+        requestUrl.searchParams.get("filter[phone_number_type]") === null &&
+        requestUrl.searchParams.getAll("filter[features][]").length === 0 &&
+        options.headers.Authorization === "Bearer test-api-key"
+      ));
+      assert.ok(loggedErrors.some((args) =>
+        String(args[0]).includes("HTTP 422") &&
+        String(args[0]).includes("10014")
+      ));
+
+      const emptyFallbackResponse = await originalFetch(
+        `${baseUrl}/api/numbers/available?city=MIAMI`,
+        { headers: { authorization: `Bearer ${authToken}` } }
+      );
+      assert.equal(emptyFallbackResponse.status, 200);
+      assert.deepEqual(await emptyFallbackResponse.json(), { numbers: [] });
+      assert.equal(requests.length, 4);
+      assert.equal(requests[3].requestUrl.searchParams.get("filter[country_code]"), "US");
+      assert.equal(requests[3].requestUrl.searchParams.get("filter[limit]"), "20");
+      assert.equal(requests[3].requestUrl.searchParams.get("filter[administrative_area]"), null);
+    });
+  } finally {
+    global.fetch = originalFetch;
+    console.error = originalConsoleError;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
+
+test("Puerto Rico uses US NDC 787 and falls back to broad US search", async () => {
   const originalFetch = global.fetch;
   const originalApiKey = process.env.TELNYX_API_KEY;
   const requests = [];
@@ -461,16 +540,19 @@ test("Puerto Rico uses the US 787 lookup and falls back to US 939", async () => 
       const numbers = (await response.json()).numbers;
       assert.equal(response.status, 200);
       assert.equal(numbers.length, 1);
-      assert.equal(numbers[0].country, "Puerto Rico");
-      assert.equal(numbers[0].countryCode, "PR");
-      assert.equal(numbers[0].flag, "🇵🇷");
+      assert.equal(numbers[0].country, "United States");
+      assert.equal(numbers[0].countryCode, "US");
+      assert.equal(numbers[0].flag, "🇺🇸");
       assert.deepEqual(requests.map(({ requestUrl }) =>
         requestUrl.searchParams.get("filter[national_destination_code]")
-      ), ["787", "939"]);
+      ), ["787", null]);
+      assert.deepEqual(requests.map(({ requestUrl }) =>
+        requestUrl.searchParams.get("filter[limit]")
+      ), ["10", "15"]);
       assert.ok(requests.every(({ requestUrl, options }) =>
         requestUrl.searchParams.get("filter[country_code]") === "US" &&
-        requestUrl.searchParams.get("filter[phone_number_type]") === "local" &&
-        requestUrl.searchParams.get("filter[limit]") === "15" &&
+        requestUrl.searchParams.get("filter[phone_number_type]") === null &&
+        requestUrl.searchParams.getAll("filter[features][]").length === 0 &&
         requestUrl.searchParams.get("filter[locality]") === null &&
         requestUrl.searchParams.get("filter[administrative_area]") === null &&
         options.headers.Authorization === "Bearer test-api-key"
