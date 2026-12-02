@@ -205,17 +205,20 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
     const requestUrl = new URL(String(url));
     telnyxRequests.push({ url: requestUrl, options });
     const countryCode = requestUrl.searchParams.get("filter[country_code]");
-    const locality = requestUrl.searchParams.get("filter[locality]");
     const administrativeArea = requestUrl.searchParams.get("filter[administrative_area]");
-    const city = locality || ({ US: "Dallas", CA: "Toronto", PR: "San Juan" }[countryCode] || "");
+    const city = ({ US: "Dallas", CA: "Toronto" }[countryCode] || "");
+    const limit = Number(requestUrl.searchParams.get("filter[limit]"));
     const records = [];
-    for (let index = 0; index < 10; index += 1) {
+    for (let index = 0; index < limit; index += 1) {
       numberCounter += 1;
       const number = `+1${String(2025550000 + numberCounter).padStart(10, "0")}`;
       const record = {
         phone_number: number,
         locality: city,
-        region: administrativeArea || ({ US: "TX", CA: "ON", PR: "PR" }[countryCode] || ""),
+        region_information: [
+          { region_type: "locality", region_name: city },
+          { region_type: "administrative_area", region_name: administrativeArea || ({ US: "TX", CA: "ON" }[countryCode] || "") }
+        ],
       };
       if (index !== 2) {
         record.cost_information = {
@@ -238,8 +241,8 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
       const numbers = (await response.json()).numbers;
       assert.equal(response.status, 200);
       assert.ok(numbers.length >= 20);
-      assert.equal(numbers.length, 24);
-      assert.ok(numbers.every((number) => ["US", "CA", "PR"].includes(number.countryCode)));
+      assert.equal(numbers.length, 21);
+      assert.ok(numbers.every((number) => ["US", "CA"].includes(number.countryCode)));
       assert.ok(numbers.every((number) =>
         number.is_vip &&
         number.tier === "vip" &&
@@ -253,10 +256,13 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
       ));
       assert.deepEqual(telnyxRequests.map((request) =>
         request.url.searchParams.get("filter[country_code]")
-      ).sort(), ["CA", "PR", "US"]);
+      ), ["US", "CA"]);
       assert.ok(telnyxRequests.every((request) =>
         request.url.searchParams.get("filter[phone_number_type]") === "local" &&
-        request.url.searchParams.get("filter[limit]") === "20" &&
+        request.url.searchParams.get("filter[limit]") ===
+          (request.url.searchParams.get("filter[country_code]") === "US" ? "15" : "10") &&
+        request.url.searchParams.get("filter[locality]") === null &&
+        request.url.searchParams.get("filter[administrative_area]") === null &&
         request.options.headers.Authorization === "Bearer test-api-key"
       ));
 
@@ -267,11 +273,12 @@ test("live VIP catalog is restricted to safe countries and affordable city numbe
       assert.equal(cityResponse.status, 200);
       assert.ok(cityNumbers.length > 0);
       assert.ok(cityNumbers.every((number) => number.countryCode === "CA" && number.cityKey === "TORONTO"));
+      assert.equal(telnyxRequests.at(-1).url.searchParams.get("filter[locality]"), null);
       assert.equal(
         telnyxRequests.at(-1).url.searchParams.get("filter[administrative_area]"),
         "ON"
       );
-      assert.equal(telnyxRequests.at(-1).url.searchParams.get("filter[limit]"), "20");
+      assert.equal(telnyxRequests.at(-1).url.searchParams.get("filter[limit]"), "15");
 
       const restrictedResponse = await originalFetch(`${baseUrl}/api/numbers/available?country_code=GB`, {
         headers: { authorization: `Bearer ${authToken}` }
@@ -304,7 +311,8 @@ test("live VIP catalog logs empty results and returns the Android response shape
       });
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), { numbers: [] });
-      assert.ok(loggedErrors.some((args) => String(args[0]).includes("returned 0 affordable numbers")));
+      assert.ok(loggedErrors.some((args) => String(args[0]).includes("returned 0 numbers for US 787")));
+      assert.ok(loggedErrors.some((args) => String(args[0]).includes("returned 0 numbers for US 939")));
     });
   } finally {
     global.fetch = originalFetch;
@@ -320,7 +328,8 @@ test("live VIP catalog logs Telnyx failures and returns an API error", async () 
   const originalApiKey = process.env.TELNYX_API_KEY;
   const loggedErrors = [];
   process.env.TELNYX_API_KEY = "test-api-key";
-  global.fetch = async () => new Response(JSON.stringify({ errors: [{ detail: "Request rejected" }] }), {
+  const providerErrorBody = JSON.stringify({ errors: [{ detail: "Request rejected" }] });
+  global.fetch = async () => new Response(providerErrorBody, {
     status: 400,
     headers: { "content-type": "application/json" }
   });
@@ -331,8 +340,12 @@ test("live VIP catalog logs Telnyx failures and returns an API error", async () 
       const response = await originalFetch(`${baseUrl}/api/numbers/available?country_code=CA`, {
         headers: { authorization: `Bearer ${authToken}` }
       });
-      assert.equal(response.status, 502);
-      assert.ok(loggedErrors.some((args) => String(args[0]).includes("search failed for CA")));
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { numbers: [] });
+      assert.ok(loggedErrors.some((args) =>
+        String(args[0]).includes("HTTP 400") &&
+        String(args[0]).includes(providerErrorBody)
+      ));
     });
   } finally {
     global.fetch = originalFetch;
@@ -342,21 +355,14 @@ test("live VIP catalog logs Telnyx failures and returns an API error", async () 
   }
 });
 
-test("live VIP catalog serves cached results when Telnyx is empty or slow", async () => {
+test("live VIP catalog returns the 60-second cache without calling Telnyx again", async () => {
   const originalFetch = global.fetch;
   const originalApiKey = process.env.TELNYX_API_KEY;
   process.env.TELNYX_API_KEY = "test-api-key";
-  let returnEmpty = false;
-  let delayResponse = false;
   let numberCounter = 0;
+  let requestCount = 0;
   global.fetch = async () => {
-    if (returnEmpty) {
-      return new Response(JSON.stringify({ data: [] }), {
-        status: 200,
-        headers: { "content-type": "application/json" }
-      });
-    }
-    if (delayResponse) await new Promise((resolve) => setTimeout(resolve, 200));
+    requestCount += 1;
     numberCounter += 1;
     return new Response(JSON.stringify({
       data: [{
@@ -378,19 +384,98 @@ test("live VIP catalog serves cached results when Telnyx is empty or slow", asyn
       assert.equal(initialResponse.headers.get("x-vip-catalog-source"), "live");
       assert.equal(initialBody.numbers.length, 1);
 
-      returnEmpty = true;
-      const fallbackResponse = await originalFetch(url, { headers });
-      const fallbackBody = await fallbackResponse.json();
-      assert.equal(fallbackResponse.status, 200);
-      assert.equal(fallbackResponse.headers.get("x-vip-catalog-source"), "stale-cache");
-      assert.deepEqual(fallbackBody.numbers, initialBody.numbers);
+      const cachedResponse = await originalFetch(url, { headers });
+      assert.equal(cachedResponse.status, 200);
+      assert.equal(cachedResponse.headers.get("x-vip-catalog-source"), "cache");
+      assert.deepEqual((await cachedResponse.json()).numbers, initialBody.numbers);
+      assert.equal(requestCount, 1);
+    });
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
 
-      returnEmpty = false;
-      delayResponse = true;
-      const slowResponse = await originalFetch(url, { headers });
-      assert.equal(slowResponse.status, 200);
-      assert.equal(slowResponse.headers.get("x-vip-catalog-source"), "stale-cache");
-      assert.deepEqual((await slowResponse.json()).numbers, initialBody.numbers);
+test("live VIP catalog handles slow Telnyx responses with a structured fallback", async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  process.env.TELNYX_API_KEY = "test-api-key";
+  global.fetch = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return new Response(JSON.stringify({ data: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    await withServer(async (baseUrl) => {
+      const response = await originalFetch(`${baseUrl}/api/numbers/available?city=SEATTLE`, {
+        headers: { authorization: `Bearer ${authToken}` }
+      });
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { numbers: [] });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
+
+test("Puerto Rico uses the US 787 lookup and falls back to US 939", async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  const requests = [];
+  let activeRequests = 0;
+  let maxActiveRequests = 0;
+  process.env.TELNYX_API_KEY = "test-api-key";
+  global.fetch = async (url, options) => {
+    const requestUrl = new URL(String(url));
+    requests.push({ requestUrl, options });
+    activeRequests += 1;
+    maxActiveRequests = Math.max(maxActiveRequests, activeRequests);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    activeRequests -= 1;
+    if (requestUrl.searchParams.get("filter[national_destination_code]") === "787") {
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return new Response(JSON.stringify({
+      data: [{
+        phone_number: "+19395550123",
+        locality: "San Juan",
+        region_information: [{ region_type: "administrative_area", region_name: "PR" }],
+        cost_information: null
+      }]
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    await withServer(async (baseUrl) => {
+      const response = await originalFetch(`${baseUrl}/api/numbers/available?city=PUERTO_RICO`, {
+        headers: { authorization: `Bearer ${authToken}` }
+      });
+      const numbers = (await response.json()).numbers;
+      assert.equal(response.status, 200);
+      assert.equal(numbers.length, 1);
+      assert.equal(numbers[0].country, "Puerto Rico");
+      assert.equal(numbers[0].countryCode, "PR");
+      assert.equal(numbers[0].flag, "🇵🇷");
+      assert.deepEqual(requests.map(({ requestUrl }) =>
+        requestUrl.searchParams.get("filter[national_destination_code]")
+      ), ["787", "939"]);
+      assert.ok(requests.every(({ requestUrl, options }) =>
+        requestUrl.searchParams.get("filter[country_code]") === "US" &&
+        requestUrl.searchParams.get("filter[phone_number_type]") === "local" &&
+        requestUrl.searchParams.get("filter[limit]") === "15" &&
+        requestUrl.searchParams.get("filter[locality]") === null &&
+        requestUrl.searchParams.get("filter[administrative_area]") === null &&
+        options.headers.Authorization === "Bearer test-api-key"
+      ));
+      assert.equal(maxActiveRequests, 1);
     });
   } finally {
     global.fetch = originalFetch;

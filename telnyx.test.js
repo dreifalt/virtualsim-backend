@@ -13,7 +13,7 @@ const {
   updatePhoneNumberConnection
 } = require("./telnyx");
 
-test("Telnyx VIP search requests a country-specific voice/SMS list and maps real candidates", async () => {
+test("Telnyx VIP search uses one location filter and maps real candidates", async () => {
   const originalFetch = global.fetch;
   const originalApiKey = process.env.TELNYX_API_KEY;
   process.env.TELNYX_API_KEY = "test-api-key";
@@ -25,8 +25,10 @@ test("Telnyx VIP search requests a country-specific voice/SMS list and maps real
     return new Response(JSON.stringify({
       data: [{
         phone_number: "+442079460123",
-        locality: "London",
-        region: "Greater London",
+        region_information: [
+          { region_type: "locality", region_name: "London" },
+          { region_type: "administrative_area", region_name: "Greater London" }
+        ],
         cost_information: { monthly_cost: "0.75", upfront_cost: "0.50" }
       }]
     }), { status: 200, headers: { "content-type": "application/json" } });
@@ -34,15 +36,14 @@ test("Telnyx VIP search requests a country-specific voice/SMS list and maps real
 
   try {
     const numbers = await searchAvailablePhoneNumbers("GB", {
-      locality: "London",
       administrativeArea: "Greater London"
     });
     assert.equal(requestUrl.pathname, "/v2/available_phone_numbers");
     assert.equal(requestUrl.searchParams.get("filter[country_code]"), "GB");
-    assert.equal(requestUrl.searchParams.get("filter[limit]"), "25");
+    assert.equal(requestUrl.searchParams.get("filter[limit]"), "15");
     assert.equal(requestUrl.searchParams.get("filter[phone_number_type]"), "local");
     assert.equal(requestOptions.headers.Authorization, "Bearer test-api-key");
-    assert.equal(requestUrl.searchParams.get("filter[locality]"), "London");
+    assert.equal(requestUrl.searchParams.get("filter[locality]"), null);
     assert.equal(requestUrl.searchParams.get("filter[administrative_area]"), "Greater London");
     assert.deepEqual(requestUrl.searchParams.getAll("filter[features][]"), ["voice", "sms"]);
     assert.deepEqual(numbers, [{
@@ -59,6 +60,60 @@ test("Telnyx VIP search requests a country-specific voice/SMS list and maps real
       monthlyCost: "0.75",
       upfrontCost: "0.50"
     }]);
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+});
+
+test("Telnyx Puerto Rico search uses the US national destination code filter", async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  process.env.TELNYX_API_KEY = "test-api-key";
+  let requestUrl;
+  global.fetch = async (url) => {
+    requestUrl = new URL(String(url));
+    return new Response(JSON.stringify({ data: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    await searchAvailablePhoneNumbers("US", {
+      nationalDestinationCode: "787"
+    });
+    assert.equal(requestUrl.searchParams.get("filter[country_code]"), "US");
+    assert.equal(requestUrl.searchParams.get("filter[national_destination_code]"), "787");
+    assert.equal(requestUrl.searchParams.get("filter[administrative_area]"), null);
+    assert.equal(requestUrl.searchParams.get("filter[locality]"), null);
+  } finally {
+    global.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = originalApiKey;
+  }
+  await assert.rejects(
+    searchAvailablePhoneNumbers("US", { locality: "New York", administrativeArea: "NY" }),
+    /cannot combine locality and administrative area/
+  );
+});
+
+test("available-number searches preserve Telnyx error status and body without retrying rate limits", async () => {
+  const originalFetch = global.fetch;
+  const originalApiKey = process.env.TELNYX_API_KEY;
+  process.env.TELNYX_API_KEY = "test-api-key";
+  let requestCount = 0;
+  const responseBody = JSON.stringify({ errors: [{ code: "rate_limited", detail: "Try later" }] });
+  global.fetch = async () => {
+    requestCount += 1;
+    return new Response(responseBody, { status: 429 });
+  };
+  try {
+    await assert.rejects(
+      searchAvailablePhoneNumbers("US"),
+      (error) => error.status === 429 && error.responseBody === responseBody
+    );
+    assert.equal(requestCount, 1);
   } finally {
     global.fetch = originalFetch;
     if (originalApiKey === undefined) delete process.env.TELNYX_API_KEY;

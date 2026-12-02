@@ -28,10 +28,11 @@ const COUNTRY_DETAILS = Object.freeze({
 const VIP_SEARCH_COUNTRIES = Object.freeze(["US", "CA", "PR"]);
 
 class TelnyxApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, responseBody = null) {
     super(message);
     this.name = "TelnyxApiError";
     this.status = status;
+    this.responseBody = responseBody;
   }
 }
 
@@ -91,7 +92,12 @@ function retryDelay(response, attempt) {
   return 250 * (2 ** attempt);
 }
 
-async function telnyxRequest(path, { method = "GET", body, apiKey = process.env.TELNYX_API_KEY } = {}) {
+async function telnyxRequest(path, {
+  method = "GET",
+  body,
+  apiKey = process.env.TELNYX_API_KEY,
+  retryOnRateLimit = true
+} = {}) {
   if (!apiKey) throw new TelnyxApiError(503, "Telnyx API is not configured.");
   const url = new URL(String(path).replace(/^\/+/, ""), `${API_BASE_URL}/`);
 
@@ -123,7 +129,7 @@ async function telnyxRequest(path, { method = "GET", body, apiKey = process.env.
         if (response.ok) throw new TelnyxApiError(502, "Telnyx returned an invalid response.");
       }
     }
-    if ((response.status === 429 || response.status >= 500) && attempt < 2) {
+    if (((response.status === 429 && retryOnRateLimit) || response.status >= 500) && attempt < 2) {
       await new Promise((resolve) => setTimeout(resolve, retryDelay(response, attempt)));
       continue;
     }
@@ -131,7 +137,7 @@ async function telnyxRequest(path, { method = "GET", body, apiKey = process.env.
       if (url.pathname === "/v2/messages") {
         console.error(`Telnyx SMS API rejected the request (${response.status}): ${rawResponse}`);
       }
-      throw new TelnyxApiError(response.status, "Telnyx rejected the API request.");
+      throw new TelnyxApiError(response.status, "Telnyx rejected the API request.", rawResponse);
     }
     return payload;
   }
@@ -302,12 +308,16 @@ async function getAvailablePhoneNumbers(countries) {
 }
 
 async function searchAvailablePhoneNumbers(countryCode, {
-  limit = 25,
+  limit = 15,
   locality,
-  administrativeArea
+  administrativeArea,
+  nationalDestinationCode
 } = {}) {
   const code = String(countryCode || "").trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(code)) throw new TypeError("Country code must be a two-letter ISO code.");
+  if (locality && administrativeArea) {
+    throw new TypeError("Telnyx number searches cannot combine locality and administrative area.");
+  }
   const country = COUNTRY_DETAILS[code] || {
     name: new Intl.DisplayNames(["en"], { type: "region" }).of(code) || code,
     dialingCode: ""
@@ -320,9 +330,14 @@ async function searchAvailablePhoneNumbers(countryCode, {
   });
   if (locality) query.set("filter[locality]", locality);
   if (administrativeArea) query.set("filter[administrative_area]", administrativeArea);
+  if (nationalDestinationCode) {
+    query.set("filter[national_destination_code]", String(nationalDestinationCode));
+  }
   query.append("filter[features][]", "voice");
   query.append("filter[features][]", "sms");
-  const response = await telnyxRequest(`/available_phone_numbers?${query}`);
+  const response = await telnyxRequest(`/available_phone_numbers?${query}`, {
+    retryOnRateLimit: false
+  });
   if (!response || !Array.isArray(response.data)) {
     throw new TelnyxApiError(502, "Telnyx returned an invalid available-phone-number inventory.");
   }
@@ -336,14 +351,28 @@ async function searchAvailablePhoneNumbers(countryCode, {
       throw error;
     }
     if (!phoneNumber) return [];
-    const regionInformation = Array.isArray(record.region_information)
+    const regionRecords = Array.isArray(record.region_information)
       ? record.region_information
-        .map((item) => String(item && (item.region_name || item.region) || "").trim())
-        .filter(Boolean)
-        .join(", ")
-      : "";
-    const locality = String(record.locality || record.city || "").slice(0, 80);
-    const region = String(record.region || record.administrative_area || regionInformation).slice(0, 80);
+      : [];
+    const localityInformation = regionRecords.find((item) =>
+      /locality|city/i.test(String(item && (item.region_type || item.type) || ""))
+    );
+    const administrativeInformation = regionRecords.find((item) =>
+      /administrative_area|state|province/i.test(String(item && (item.region_type || item.type) || ""))
+    );
+    const regionInformation = regionRecords
+      .map((item) => String(item && (item.region_name || item.region) || "").trim())
+      .filter(Boolean)
+      .join(", ");
+    const locality = String(
+      record.locality || record.city || (localityInformation && localityInformation.region_name) || ""
+    ).slice(0, 80);
+    const region = String(
+      record.administrative_area ||
+      record.region ||
+      (administrativeInformation && (administrativeInformation.region_name || administrativeInformation.region_code)) ||
+      regionInformation
+    ).slice(0, 80);
     const costInformation = record.cost_information && typeof record.cost_information === "object"
       ? record.cost_information
       : {};
@@ -407,6 +436,7 @@ module.exports = {
   COUNTRY_DETAILS,
   VIP_SEARCH_COUNTRIES,
   TelnyxApiError,
+  countryFlag,
   createCredentialConnection,
   deleteCredentialConnection,
   getAvailablePhoneNumbers,
