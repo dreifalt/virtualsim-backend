@@ -377,7 +377,7 @@ function createToken(user) {
   return jwt.sign(
     { sub: user.id, ver: user.token_version },
     JWT_SECRET,
-    { expiresIn: "12h", issuer: "virtualsim-master" }
+    { expiresIn: "30d", issuer: "virtualsim-master" }
   );
 }
 
@@ -1648,7 +1648,8 @@ app.get("/api/vip/numbers", authenticate, getVipNumbersHandler);
 app.get("/api/vip/available", authenticate, getVipNumbersHandler);
 app.get("/api/numbers/vip", authenticate, getVipNumbersHandler);
 
-app.get("/api/numbers/available", authenticate, async (req, res, next) => {
+app.get("/api/numbers/available", async (req, res, next) => {
+  res.set("Cache-Control", "no-store");
   const countryCode = String(req.query.country_code || "ALL").trim().toUpperCase();
   const cityKey = String(req.query.city || "ALL").trim().toUpperCase();
   if (countryCode !== "ALL" && !SAFE_COUNTRIES.includes(countryCode)) {
