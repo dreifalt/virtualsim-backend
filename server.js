@@ -34,6 +34,7 @@ const {
   parseInboundSms,
   searchAvailablePhoneNumbers,
   sendSms,
+  telnyxRequest,
   updatePhoneNumberConnection
 } = require("./telnyx");
 const { Resend } = require("resend");
@@ -439,6 +440,113 @@ function requireAdmin(req, res, next) {
   }
   return next();
 }
+
+app.post("/api/cron/release-expired-vip", async (req, res, next) => {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret || req.headers["x-cron-secret"] !== cronSecret) {
+    return res.status(401).json({ error: "Unauthorized." });
+  }
+
+  const errors = [];
+  let releasedCount = 0;
+  try {
+    const expiredNumbers = await pool.query(
+      `SELECT p.id, p.user_id, p.phone_number
+       FROM phone_numbers p
+       WHERE p.is_vip = true
+         AND p.user_id IS NOT NULL
+         AND p.vip_expires_at < now() - interval '24 hours'
+         AND EXISTS (
+           SELECT 1
+           FROM vip_entitlements e
+           WHERE e.user_id = p.user_id
+             AND e.number_id = p.id
+             AND e.period_ends_at < now() - interval '24 hours'
+         )
+       ORDER BY p.vip_expires_at`
+    );
+
+    for (const number of expiredNumbers.rows) {
+      try {
+        const query = new URLSearchParams({
+          "filter[phone_number]": number.phone_number
+        });
+        const inventory = await telnyxRequest(`/phone_numbers?${query}`);
+        if (!inventory || !Array.isArray(inventory.data)) {
+          throw new TelnyxApiError(502, "Telnyx returned an invalid phone-number response.");
+        }
+        const telnyxNumber = inventory.data.find(
+          (item) => item.phone_number === number.phone_number
+        );
+        if (telnyxNumber) {
+          if (!telnyxNumber.id) {
+            throw new TelnyxApiError(502, "Telnyx did not return a phone-number ID.");
+          }
+          await telnyxRequest(`/phone_numbers/${encodeURIComponent(telnyxNumber.id)}`, {
+            method: "DELETE"
+          });
+        }
+
+        const cleanup = await pool.query(
+          `WITH expired_number AS (
+             UPDATE phone_numbers p
+             SET active = false,
+                 is_vip = false,
+                 telnyx_phone_number_id = NULL,
+                 telnyx_connection_id = NULL
+             WHERE p.id = $1
+               AND p.user_id = $2
+               AND p.is_vip = true
+               AND p.vip_expires_at < now() - interval '24 hours'
+               AND EXISTS (
+                 SELECT 1
+                 FROM vip_entitlements e
+                 WHERE e.user_id = p.user_id
+                   AND e.number_id = p.id
+                   AND e.period_ends_at < now() - interval '24 hours'
+               )
+             RETURNING p.id, p.user_id
+           ),
+           updated_entitlement AS (
+             UPDATE vip_entitlements e
+             SET number_id = NULL,
+                 unlimited_otps = false,
+                 talktime_remaining_seconds = 0
+             FROM expired_number p
+             WHERE e.user_id = p.user_id
+               AND e.number_id = p.id
+               AND e.period_ends_at < now() - interval '24 hours'
+             RETURNING e.user_id
+           )
+           SELECT COUNT(*)::integer AS updated_numbers,
+                  (SELECT COUNT(*)::integer FROM updated_entitlement) AS updated_entitlements
+           FROM expired_number`,
+          [number.id, number.user_id]
+        );
+        if (cleanup.rows[0].updated_numbers !== 1) {
+          continue;
+        }
+        if (cleanup.rows[0].updated_entitlements !== 1) {
+          errors.push({
+            phoneNumber: number.phone_number,
+            error: "The expired VIP entitlement could not be updated."
+          });
+          continue;
+        }
+        releasedCount += 1;
+      } catch (error) {
+        errors.push({
+          phoneNumber: number.phone_number,
+          error: error.message
+        });
+      }
+    }
+
+    return res.json({ releasedCount, errors });
+  } catch (error) {
+    return next(error);
+  }
+});
 
 app.post("/admin/reset-users", adminLimiter, requireAdmin, async (req, res, next) => {
   if (!req.body || req.body.confirm !== true) {
