@@ -182,15 +182,17 @@ CREATE TABLE IF NOT EXISTS users (
   id text PRIMARY KEY,
   email text UNIQUE,
   password_hash text,
+  device_id text UNIQUE,
   phone_number text,
   phone_verified_at timestamptz,
   credits integer NOT NULL DEFAULT 0 CHECK (credits >= 0),
   token_version integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT users_identity_check CHECK (email IS NOT NULL OR phone_number IS NOT NULL)
+  CONSTRAINT users_identity_check CHECK (email IS NOT NULL OR phone_number IS NOT NULL OR device_id IS NOT NULL)
 );
 ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
 ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS device_id text;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_number text;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_verified_at timestamptz;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_enabled boolean NOT NULL DEFAULT false;
@@ -198,11 +200,24 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_code text;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_expires_at timestamptz;
 DO $$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'users_identity_check') THEN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'users'::regclass
+      AND conname = 'users_identity_check'
+      AND pg_get_constraintdef(oid) NOT LIKE '%device_id%'
+  ) THEN
+    ALTER TABLE users DROP CONSTRAINT users_identity_check;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'users'::regclass AND conname = 'users_identity_check'
+  ) THEN
     ALTER TABLE users
-      ADD CONSTRAINT users_identity_check CHECK (email IS NOT NULL OR phone_number IS NOT NULL);
+      ADD CONSTRAINT users_identity_check
+      CHECK (email IS NOT NULL OR phone_number IS NOT NULL OR device_id IS NOT NULL);
   END IF;
 END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS users_device_id_idx ON users(device_id);
 CREATE UNIQUE INDEX IF NOT EXISTS users_phone_number_idx ON users(phone_number);
 CREATE TABLE IF NOT EXISTS phone_numbers (
   id text PRIMARY KEY,
@@ -1330,6 +1345,31 @@ app.post("/api/auth/phone/request", phoneOtpRequestLimiter, async (req, res, nex
       return next(error);
     }
     return res.json({ sent: true, expiresInSeconds: 600 });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/api/auth/guest", authLimiter, async (req, res, next) => {
+  const deviceId = String(req.body?.device_id || "").trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deviceId)) {
+    return res.status(400).json({ error: "device_id must be a valid UUID." });
+  }
+
+  try {
+    const result = await pool.query(
+      `INSERT INTO users (id, email, password_hash, device_id)
+       VALUES ($1, NULL, NULL, $2)
+       ON CONFLICT (device_id) DO UPDATE SET device_id = EXCLUDED.device_id
+       RETURNING id, email, phone_number, credits, token_version`,
+      [crypto.randomUUID(), deviceId]
+    );
+    const user = result.rows[0];
+    const hasVipNumber = await userHasActiveVipNumber(user.id);
+    return res.json({
+      token: createToken(user),
+      profile: publicProfile(user, false, hasVipNumber)
+    });
   } catch (error) {
     return next(error);
   }
@@ -2581,6 +2621,149 @@ app.post("/api/store/verify-vip", authenticate, async (req, res, next) => {
     }
   } catch (error) {
     return next(error);
+  }
+});
+
+app.post("/api/vip/restore", authenticate, async (req, res, next) => {
+  const purchaseTokens = req.body?.purchaseTokens;
+  if (!Array.isArray(purchaseTokens) || purchaseTokens.length > 20 ||
+      purchaseTokens.some((token) => typeof token !== "string" ||
+        token.trim().length === 0 || token.length > 8192)) {
+    return res.status(400).json({
+      error: "purchaseTokens must be an array of up to 20 valid Google Play purchase tokens."
+    });
+  }
+
+  const tokenHashes = [...new Set(purchaseTokens.map((token) =>
+    crypto.createHash("sha256").update(token).digest("hex")
+  ))];
+  const client = await pool.connect();
+  let transactionStarted = false;
+  try {
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    const purchases = tokenHashes.length > 0
+      ? await client.query(
+          `SELECT vp.purchase_token_hash, vp.user_id AS previous_user_id, vp.number_id,
+                  p.id, p.phone_number, p.country, p.city, p.dialing_code, p.flag,
+                  p.vip_expires_at, e.monthly_talktime_seconds,
+                  e.talktime_remaining_seconds, e.unlimited_otps,
+                  e.period_started_at, e.period_ends_at
+           FROM vip_purchases vp
+           JOIN phone_numbers p ON p.id = vp.number_id AND p.user_id = vp.user_id
+           LEFT JOIN vip_entitlements e ON e.user_id = vp.user_id AND e.number_id = p.id
+           WHERE vp.purchase_token_hash = ANY($1::text[])
+             AND vp.product_id = $2 AND vp.status = 'active'
+             AND p.active AND p.number_type = 'VIP_PRIVATE'
+             AND (p.vip_expires_at IS NULL OR p.vip_expires_at > now())
+           ORDER BY p.vip_expires_at DESC NULLS FIRST, vp.created_at DESC
+           FOR UPDATE OF vp, p`,
+          [tokenHashes, VIP_PRODUCT_ID]
+        )
+      : { rows: [] };
+    const purchasesToRestore = purchases.rows;
+    const numberIds = [...new Set(purchasesToRestore.map((purchase) => purchase.id))];
+
+    if (purchasesToRestore.length > 0) {
+      await client.query(
+        `UPDATE vip_purchases
+         SET user_id = $1
+         WHERE purchase_token_hash = ANY($2::text[])`,
+        [req.user.id, purchasesToRestore.map((purchase) => purchase.purchase_token_hash)]
+      );
+      await client.query(
+        "UPDATE phone_numbers SET user_id = $1 WHERE id = ANY($2::text[])",
+        [req.user.id, numberIds]
+      );
+      await client.query(
+        "UPDATE sms_messages SET user_id = $1 WHERE number_id = ANY($2::text[])",
+        [req.user.id, numberIds]
+      );
+      await client.query(
+        "DELETE FROM vip_entitlements WHERE number_id = ANY($1::text[]) AND user_id <> $2",
+        [numberIds, req.user.id]
+      );
+
+      const currentEntitlement = await client.query(
+        `SELECT number_id, monthly_talktime_seconds, talktime_remaining_seconds,
+                unlimited_otps, period_started_at, period_ends_at
+         FROM vip_entitlements
+         WHERE user_id = $1 AND period_ends_at > now()
+         FOR UPDATE`,
+        [req.user.id]
+      );
+      const currentEntitlementIsRestored =
+        currentEntitlement.rowCount > 0 &&
+        numberIds.includes(currentEntitlement.rows[0].number_id);
+      const restoreEntitlement = !currentEntitlementIsRestored
+        ? purchasesToRestore.find((purchase) => purchase.period_ends_at) || purchasesToRestore[0]
+        : null;
+      if (restoreEntitlement) {
+        await client.query(
+          `INSERT INTO vip_entitlements
+           (user_id, number_id, monthly_talktime_seconds, talktime_remaining_seconds,
+            unlimited_otps, period_started_at, period_ends_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (user_id) DO UPDATE
+           SET number_id = EXCLUDED.number_id,
+               monthly_talktime_seconds = EXCLUDED.monthly_talktime_seconds,
+               talktime_remaining_seconds = EXCLUDED.talktime_remaining_seconds,
+               unlimited_otps = EXCLUDED.unlimited_otps,
+               period_started_at = EXCLUDED.period_started_at,
+               period_ends_at = EXCLUDED.period_ends_at`,
+          [
+            req.user.id,
+            restoreEntitlement.id,
+            restoreEntitlement.monthly_talktime_seconds ?? MONTHLY_CALL_LIMIT_SECONDS,
+            restoreEntitlement.talktime_remaining_seconds ?? MONTHLY_CALL_LIMIT_SECONDS,
+            restoreEntitlement.unlimited_otps ?? true,
+            restoreEntitlement.period_started_at || new Date(),
+            restoreEntitlement.period_ends_at || restoreEntitlement.vip_expires_at ||
+              new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+          ]
+        );
+      }
+    }
+
+    const [activeNumbers, entitlement] = await Promise.all([
+      client.query(
+        `SELECT id, phone_number, country, city, dialing_code, flag, vip_expires_at
+         FROM phone_numbers
+         WHERE user_id = $1 AND active AND number_type = 'VIP_PRIVATE'
+           AND (vip_expires_at IS NULL OR vip_expires_at > now())
+         ORDER BY created_at, id`,
+        [req.user.id]
+      ),
+      client.query(
+        `SELECT number_id, monthly_talktime_seconds, talktime_remaining_seconds,
+                unlimited_otps, period_ends_at
+         FROM vip_entitlements
+         WHERE user_id = $1`,
+        [req.user.id]
+      )
+    ]);
+
+    await client.query("COMMIT");
+    transactionStarted = false;
+    const currentEntitlement = entitlement.rows[0] || null;
+    return res.json({
+      restoredCount: purchasesToRestore.length,
+      numbers: activeNumbers.rows.map(vipNumberResponse),
+      entitlement: {
+        active: Boolean(currentEntitlement && new Date(currentEntitlement.period_ends_at).getTime() > Date.now()),
+        numberId: currentEntitlement?.number_id || null,
+        monthlyTalktimeSeconds: currentEntitlement?.monthly_talktime_seconds || 0,
+        talktimeRemainingSeconds: currentEntitlement?.talktime_remaining_seconds || 0,
+        unlimitedOtps: Boolean(currentEntitlement?.unlimited_otps),
+        periodEndsAt: currentEntitlement?.period_ends_at || null
+      }
+    });
+  } catch (error) {
+    if (transactionStarted) await client.query("ROLLBACK");
+    return next(error);
+  } finally {
+    client.release();
   }
 });
 

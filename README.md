@@ -33,13 +33,15 @@ For isolated staging tests, set `NODE_ENV=staging` and explicitly enable `STAGIN
 
 ## API
 
-- `POST /api/auth/register` and `POST /api/auth/login` — create an account or receive a 12-hour bearer token.
+- `POST /api/auth/register` and `POST /api/auth/login` — create an account or receive a 30-day bearer token.
+- `POST /api/auth/guest` — create or resume a no-email account using `{ "device_id": "<UUID>" }`.
 - `POST /api/auth/phone/request` and `POST /api/auth/phone/verify` — send and verify a six-digit sign-in code, then create or authenticate a phone-based account.
 - `GET /api/profile` — return the caller's profile, wallet credits, and VIP availability.
 - `GET /api/numbers` — return only numbers assigned to the caller.
 - `GET /api/numbers/available?city=ALL` — live-search affordable VIP numbers across configured US, Canadian, and Puerto Rico cities. Use a supported `city` key to filter.
 - `GET /api/numbers/vip` — list legacy unassigned VIP inventory.
 - `POST /api/store/verify-vip` — verify a Google Play Billing token, provision/attach the selected VIP SIM, and activate its calling entitlement.
+- `POST /api/vip/restore` — with bearer auth, submit `{ "purchaseTokens": ["..."] }` to restore active purchases to the current account and retrieve its VIP numbers and entitlement status.
 - `GET /api/messages` — return only the active VIP customer's SMS messages from the last 24 hours.
 - `GET /api/voip-config` — automatically provision or return the caller's Telnyx SIP account; requires bearer auth and uses `Cache-Control: no-store`.
 - `POST /api/voip/call-authorize` and `POST /api/voip/call-complete` — reserve and reconcile monthly outgoing call allowance for app-managed calls.
